@@ -10,7 +10,8 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from native_unified import (
     CHART_KS, DS, EXPECTED_FILES, INDEX, INDEXER, KB, KS, TEXT_KS,
-    configuration, cutover, kb_replacement, validate_content, verify_definition,
+    configuration, cutover, kb_replacement, restore_test_route, test_route,
+    validate_content, verify_definition,
 )
 
 
@@ -35,6 +36,14 @@ class UnifiedNativeTests(unittest.TestCase):
                          ".docx,.pdf,.png")
         self.assertIsNone(indexer["schedule"])
         self.assertTrue(indexer["disabled"])
+
+    def test_unified_builder_does_not_generate_or_depend_on_legacy_multiple_sources(self):
+        with patch("native_chart_demo.configuration", side_effect=AssertionError("legacy builder")):
+            config = configuration()
+        self.assertEqual(set(config), {"index", "skillset", "datasource", "indexer", "knowledgeSource"})
+        self.assertNotIn("datasources", config)
+        self.assertNotIn("indexers", config)
+        self.assertEqual(len(config["indexer"]["fieldMappings"]), 6)
 
     def test_merge_preserves_docx_text_and_appends_image_descriptions_before_index_output(self):
         config = configuration()
@@ -155,6 +164,76 @@ class UnifiedNativeTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "validation incomplete"):
                         cutover(None)
                 network.assert_not_called()
+
+    def test_test_route_only_sets_known_unified_ks_without_bypassing_permissions_or_rerunning(self):
+        config = configuration()
+        current = {
+            "name": KB, "models": [], "outputMode": "extractiveData",
+            "retrievalReasoningEffort": {"kind": "minimal"},
+            "knowledgeSources": [{"name": TEXT_KS}, {"name": CHART_KS}],
+            "@odata.etag": '"before"',
+        }
+        journal = Mock(value={})
+        changed = {**deepcopy(current), "knowledgeSources": [{"name": KS}]}
+        kb_reads = iter([current, changed])
+
+        def read(method, path):
+            self.assertEqual(method, "GET")
+            for collection, key in (("indexes", "index"), ("skillsets", "skillset"),
+                                    ("datasources", "datasource"), ("knowledgesources", "knowledgeSource")):
+                if path == collection + "/" + config[key]["name"]:
+                    value = deepcopy(config[key])
+                    if key == "datasource":
+                        value["credentials"]["connectionString"] = None
+                    return value
+            if path == "indexers/" + INDEXER:
+                return config["indexer"]
+            if path.endswith("/status"):
+                return {"executionHistory": [{}], "lastResult": {
+                    "status": "success", "itemsProcessed": 7, "itemsFailed": 0}}
+            if path.endswith("/stats"):
+                return {"documentCount": 7}
+            if path == "knowledgebases/" + KB:
+                return next(kb_reads)
+            return {"disabled": True}
+
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "native-unified-validate-current-20261125.json").write_text(
+                '{"status":"failed-no-automatic-retry","result":{"@odata.count":0}}')
+            with patch("native_unified.EVIDENCE", Path(directory)), \
+                    patch("native_unified.search", side_effect=read), \
+                    patch("native_unified.conditional_search_put") as write:
+                test_route(journal)
+        write.assert_called_once()
+        path, body, etag = write.call_args.args
+        self.assertEqual(path, "knowledgebases/" + KB)
+        self.assertEqual(body["knowledgeSources"], [{"name": KS}])
+        self.assertEqual(etag, '"before"')
+        self.assertEqual(journal.value["acceptance"], "pending-not-a-production-cutover")
+        self.assertEqual(journal.value["newPermissions"], 0)
+        self.assertEqual(journal.value["newIndexerRuns"], 0)
+
+    def test_test_route_restore_refuses_concurrent_kb_edit_before_any_write(self):
+        before = {
+            "name": KB, "models": [], "outputMode": "extractiveData",
+            "retrievalReasoningEffort": {"kind": "minimal"},
+            "knowledgeSources": [{"name": TEXT_KS}, {"name": CHART_KS}],
+            "@odata.etag": '"before"',
+        }
+        after = {**deepcopy(before), "knowledgeSources": [{"name": KS}]}
+        evidence = {"status": "success",
+                    "purpose": "explicit-unified-route-for-real-AB-testing",
+                    "kbBefore": before, "kbAfter": after}
+        changed = {**deepcopy(after), "knowledgeSources": [{"name": "unrelated"}]}
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "native-unified-test-route-20261125.json").write_text(
+                json.dumps(evidence), encoding="utf-8")
+            with patch("native_unified.EVIDENCE", Path(directory)), \
+                    patch("native_unified.search", return_value=changed), \
+                    patch("native_unified.conditional_search_put") as write:
+                with self.assertRaises(ValueError):
+                    restore_test_route(Mock(value={}))
+                write.assert_not_called()
 
 
 if __name__ == "__main__":

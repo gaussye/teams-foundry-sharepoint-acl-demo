@@ -1,6 +1,6 @@
 # Teams + Foundry + SharePoint：原生 Indexer Demo
 
-> **最新状态：2026-11-25 统一管线迁移未验收，已恢复原入口。** 已部署1个Data source＋1个Indexer读取既有三库的7个DOCX/PDF/PNG，并成功入库7条；但管理员自身身份的普通权限过滤读回为0条，尚不能确认正文/图片描述读回及新管线查询权限。没有提权绕过或扩大MI权限，KB已恢复原有两个来源，原4个图表Indexer恢复启用，新统一Indexer暂停保留。**目前不能说线上已合并完成**。目标结构、失败证据及后续诊断边界见第9节；第4–8节的截图和A/B测试属于合并前版本。
+> **最新状态：2026-11-25 16:14新增B实测内容及4个引用均指向统一Index，KB保持唯一统一KS。** 本次Public/HR正文、PDF/PNG图表数值与最高最低正确，未见Finance特定内容；仅本次答案/引用级通过，不是稳定性、完整ACLtrace或旧引用根因证明。累计实际A2/B2共4次，每次新增试验均另行批准。此前A首败及B旧引用失败保留。KB不再自行回退，未删除旧对象、重跑入库或扩大权限。
 
 ## 1. 背景、需求与实际结果
 
@@ -34,7 +34,57 @@
 
 ## 2. 架构与权限流程
 
-以下图为原始DOCX基线架构；现有图表扩展和待验收统一架构分别见第8、9节。
+### 2.1 最新统一架构
+
+最新保存状态为 **2026-11-25**：一个 Data source 限定三个库，一个原生 Indexer 与 Skillset 将 **3 DOCX + 2 PDF + 2 PNG** 写入同一个统一 Index（7 条记录）；既有 Native KB 仅引用统一 KS，复用原 Agent、Bot、模型及身份。以下是部署记录示意，**不是本次重新运行或实时遥测**。
+
+![Native 最新统一系统架构：单 Data source、Indexer、Skillset 和 Index，正文/图片描述及权限分离](docs/images/indexed/native-unified-architecture.png)
+
+[动态图](docs/images/indexed/native-unified-architecture.gif) · [可编辑 Excalidraw 源文件](docs/images/indexed/native-unified-architecture.excalidraw)
+
+### 2.2 入库与查询流程
+
+```mermaid
+flowchart TD
+    subgraph INGEST["入库：原生读取内容和 ACL；当前 Indexer 暂停、无调度"]
+        SMI["Search 系统 MI → 既有 FIC → 采集应用"]
+        SP["Public / Finance / HR 三库<br/>3 DOCX + 2 PDF + 2 PNG"]
+        DS["native-unified-ds<br/>3 条 includeLibrary；不授予权限"]
+        IX["native-unified-indexer<br/>正文提取 + normalized_images"]
+        VIS["GenAI Prompt Skill<br/>既有视觉模型生成图片描述"]
+        MERGE["Text Merge Skill<br/>保留正文 + AI-generated 图片描述"]
+        INDEX["native-unified-index：7 条记录<br/>一源文件一记录，无 OCR / embedding / 额外分块"]
+        SMI --> SP --> DS --> IX
+        IX -->|"原正文"| MERGE
+        IX -->|"仅图片及固定指令"| VIS --> MERGE
+        MERGE -->|"unifiedContent → content"| INDEX
+        IX -->|"直接映射 userIds / groupIds / 路径 / 站点；不经模型"| INDEX
+    end
+    subgraph QUERY["查询：同一 Native Agent / KB；当前唯一统一 KS"]
+        USER["A / B Teams 个人聊天"]
+        AGENT["native Bot → native Agent"]
+        PMI["Foundry 项目 MI<br/>Search 服务访问身份"]
+        KB["MCP → native KB → native-unified-ks"]
+        ACL["Search 用户 / 组权限检查"]
+        ANSWER["授权正文及图片描述<br/>→ 生成模型 → 答案和来源引用"]
+        USER --> AGENT --> KB --> ACL --> ANSWER
+        PMI -->|"服务认证"| KB
+        USER -.->|"可信用户授权上下文；完整传递轨迹待审计"| ACL
+        SMI -.->|"注册的采集应用用于 SharePoint 站点组解析"| ACL
+        INDEX --> ACL
+    end
+```
+
+图片描述模型用于**入库内容提取**，Agent 模型用于**查询后回答**，两次职责不同；ACL 不由任何模型生成或判断。查询服务身份、来源采集身份和最终用户文档权限也不能混用。
+
+**当前边界：** 新统一 Indexer 暂停且无计划，旧对象保留但 KB 不自行回退旧 KS。最新 B 本次内容及四个引用指向统一 Index；A 首次最低项错误、B 早期旧引用失败仍保留。不是全部 A/B 引用、稳定性、撤权或完整 ACL 决策审计通过，详见 §9.6–9.11。
+
+### 2.3 原始 DOCX 基线（历史）
+
+下面仅记录 2026-11-24 的三库分别采集方案，不代表最新统一入口。
+
+<details>
+<summary>原始三个 Data source / Indexer 的流程图</summary>
 
 ```mermaid
 flowchart TD
@@ -65,6 +115,8 @@ flowchart TD
 **原始三个 Data source/Indexer 合用一个 Index**：三库权限不同，但字段和处理方式一致；各来源单独限定、运行和留证，不必为 A/B 建不同 Index。原始DOCX管线没有Skillset，一文件一记录，结束后禁用、无定时计划；这不是第8节图表管线或第9节统一管线的当前配置。
 
 后续若添加Text Split，必须把 `/document/metadata_user_ids`、`metadata_group_ids`、来源路径和来源站点投影到**每个chunk**。`skipIndexingParentDocuments` 模式下仅给父级做fieldMappings不够；新旧chunk的更新、删除和权限传播也须测试。第9节统一方案仍是一文件一记录，不使用chunk-only投影，因此保留Indexer直接ACL映射。
+
+</details>
 
 ## 3. 身份、权限与真实 scope
 
@@ -470,7 +522,7 @@ B图由子会话从已有CU原图裁掉账号/侧栏并明确遮挡旧消息，�
 
 **结论：** 四种“身份×格式”都有真实允许内容，A未见HR、B未见Finance，配对可见答案级隔离观察通过。图表答案的严格字段完整性为3个通过、1个部分通过（A PDF漏显式最低项），不包装成四项全通过，也不补发。没有完整caller/逐chunk ACL决策trace、撤权测试、完整引用至文件映射或全SharePoint授权语义证明；没有另发遥测或后台检索。本轮实际A/B各1、共2/2题，无余额，UI已停止。
 
-## 9. 一个 Data source、一个 Indexer 的统一方案（未完成验收）
+## 9. 一个 Data source、一个 Indexer 的统一方案（最新B答案/引用级通过）
 
 ### 9.1 为什么可以合并，为什么不用扩大 MI 权限
 
@@ -487,7 +539,7 @@ flowchart LR
     MERGE["Text Merge Skill<br/>原始正文 + 图片描述"]
     INDEX["统一Index<br/>一源文件一记录<br/>源ACL / 路径 / 站点"]
     KS["1个searchIndex KS"]
-    KB["既有native KB / Agent<br/>仅验收后切换"]
+    KB["既有native KB / Agent<br/>当前唯一统一KS；不自行回退"]
     SP --> DS --> IX --> MERGE --> INDEX --> KS --> KB
     IX --> VIS --> MERGE
     IX -.->|"原生ACL字段映射，不经模型"| INDEX
@@ -500,10 +552,10 @@ flowchart LR
 | Data source | `teams-acl-demo-sp-native-unified-ds`，仅Public/Finance/HR三库 |
 | Indexer | `teams-acl-demo-sp-native-unified-indexer`，三种格式，一次初始入库，当前暂停，schedule null |
 | Skillset | `teams-acl-demo-sp-native-unified-skillset`，复用图表视觉模型Skill，再Merge原文与图片描述 |
-| Index / KS | `teams-acl-demo-sp-native-unified-index` / `teams-acl-demo-sp-native-unified-ks`，已有7条记录，但查询验收未通过 |
-| KB当前路由 | 已恢复原 `teams-acl-demo-sp-native-ks` ＋ `teams-acl-demo-sp-native-charts-ks`，不是统一KS |
+| Index / KS | `teams-acl-demo-sp-native-unified-index` / `teams-acl-demo-sp-native-unified-ks`，7条记录；最新B本次内容/四引用通过，早期失败及完整审计边界见 §9.6–9.11 |
+| KB当前路由 | 按用户纠正，现仅 `teams-acl-demo-sp-native-unified-ks`；先前恢复旧两KS的历史不抹掉 |
 
-统一Skillset不再只投影 `normalized_images/*`，否则纯文字DOCX会丢失。它保留 `/document/content`，把图片Skill的 `description` 按contentOffset合并成 `unifiedContent`，再用outputFieldMappings写入 `content`。每段图片描述带 `[AI-generated image description]` 边界，不能冒充原文事实。小型测试资料暂不额外分块、embedding或OCR；独立PNG没有原正文时使用图片描述，一份PDF包含正文时两者都保留。这个处理定义已通过本地检查，但真实七份内容的成功读回仍是待验收项。
+统一Skillset不再只投影 `normalized_images/*`，否则纯文字DOCX会丢失。它保留 `/document/content`，把图片Skill的 `description` 按contentOffset合并成 `unifiedContent`，再用outputFieldMappings写入 `content`。每段图片描述带 `[AI-generated image description]` 边界，不能冒充原文事实。小型测试资料暂不额外分块、embedding或OCR；独立PNG没有原正文时使用图片描述，一份PDF包含正文时两者都保留。处理定义已通过本地检查，后续用户答案中观察到允许的正文及图表内容；全部七份索引内容逐项准确性和完整ACL轨迹仍未验收。
 
 由于一文件一记录，Indexer直接映射 `metadata_user_ids`→`userIds`、`metadata_group_ids`→`groupIds`、`metadata_spo_site_url`→创建时已标记的 `SharePointSiteUrl`，并保留必需 `metadata_spo_item_path`。ACL/站点/来源路径仍不可返回、不传给模型，不硬编码A/B授权清单。没有投影父子索引，因此也没有 `parentId` 字段。
 
@@ -521,7 +573,7 @@ flowchart LR
 
 ### 9.4 代码与证据
 
-- [`scripts/native_unified.py`](scripts/native_unified.py)：生成统一定义、精确预检、分阶段创建/一次入库、只读统计核实、普通管理员内容读回、ETag切换与自身变更回退；遇错保存证据，不提权回退、不自动重跑。当前代码将**成功的普通用户内容核验设为切换前置条件**，修正本次先切换后验证的执行顺序；实际先后仍按上文保留。
+- [`scripts/native_unified.py`](scripts/native_unified.py)：直接生成唯一DS/Indexer，不再生成多来源图表配置后裁剪。复用既有图像描述提示和端点，优化前后对象定义完全一致，没有为重构重跑入库。包含精确预检、分阶段创建/一次入库、只读统计核实、普通管理员内容读回、ETag切换与自身变更回退；遇错保存证据，不提权回退、不自动重跑。正式 `cutover` 仍要求成功的非提权内容核验；另有明确的 `test-route` 仅供用户主动批准后的A/B实验，不把测试路由写成正式验收。
 - [`tests/test_native_unified.py`](tests/test_native_unified.py)：三库/三格式单来源、正文和图片合并、原生ACL直接映射、KB范围与ETag、隐藏连接串读回、正文丢失拒绝及未验证不得切换。离线测试不是线上ACL验收。
 - 私有 `.azure/indexed/native-unified-{preflight,deploy,resume-deploy,ingest,verify-ingest,cutover,validate-content,rollback,final-readback}-20261125.json` 保留每次真实结果；原始权限/正文诊断证据不入库。
 
@@ -530,6 +582,127 @@ flowchart LR
 python -B .\scripts\native_unified.py definitions
 python -B -m unittest discover -s tests -p "test_native_unified.py" -v
 ```
+
+### 9.5 后续用户要求的统一管线复测
+
+2026-11-25下午，用户明确要求“按照一个Data source＋一个Indexer，优化代码，用新的统一管线测试”。本轮普通管理员身份读取仍为0，原始失败没有改写。为验证**真实最终用户**而非admin，显式 `test-route` 仅将既有KB的两个旧来源替换为已存在的统一KS，使用If-Match，未新建KB/Agent/Bot、未更改权限或源ACL、未启用/重跑Indexer。
+
+测试路由配置成功不代表答案或权限正确。独立Computer Use子会话核实真实A/B demo UPN、正确Native个人聊天及本轮是否已有问题；每用户最多1题，发送前精确确认，检查正文及两类图表、对方部门内容拒绝和引用是否指向**native-unified-index**。先前10:38/10:48图表题属于旧管线，不能作为本轮结果。
+
+**真实测试阻塞：** 14:51:45 UTC+8子会话fresh观察只有公司账号Teams，没有demo A/B既有Native聊天；没有登录、代测或发题。审批/助手发送均0/2，14:47后用户手发数量未知，准备账号后必须先查历史。用户准备提示未收到实际回答，不能假定窗口已可用；没有本轮答案、引用或测试截图，不能判统一管线通过或失败。
+
+上述发送前阻塞在用户手工准备A/B后解除；A原一次题之外，用户后来单独明确批准额外A一次，最终实际A2/B1共3。测试时KB确实唯一统一KS；B出现旧Index引用后 `restore-test-route` 仅恢复这次KB来源修改，未改旧Indexer、未提权或重跑处理。该恢复带ETag并拒绝覆盖并发修改。新统一Indexer继续暂停，没有删除任何旧对象。63项Python本地测试通过，不代替真实用户验收。
+
+### 9.6 新统一管线A的实际答复（B待完成）
+
+A完整UPN、既有Native/Nati个人聊天已fresh核实。发送前最新题为旧轮10:38 PRISM，没有14:47后的新题；用户精确批准本轮完整问题后Send一次。原题 `1795589686792`、答复 `1795589689565`，UI显示2026-11-25 14:54 UTC+8；没有补发。
+
+```text
+Using only documents I can access, report the Project Cedar allocation and verification code from each source DOCX, then report the verification marker and North/Central/South values for both the embedded-PDF PRISM chart and the standalone-PNG PRISM chart. State the highest and lowest chart regions explicitly and cite each source file name. Do not infer unavailable documents or retry.
+```
+
+| A本轮要求 | 实际结果 |
+| --- | --- |
+| DOCX正文 | Public1000/CEDAR-P731、Finance4200/CEDAR-F482及两DOCX来源名均正确，证明A能通过新路由取得正文 |
+| 内嵌PDF图 | PRISM-F61、North20/Central60/South40、Central最高、先升后降均正确；**South40被标为最低，实际应North20，因此准确性FAIL**，不是上轮仅漏答 |
+| 独立PNG图 | PRISM-F82、North80/Central40/South20、North最高/South最低、下降趋势、文件名正确 |
+| 来源与拒绝观察 | 引用1、2弹窗明确指向**native-unified-index**；3、4因用户输入两次中断未核实，不伪造完整引用映射。答复未见HR来源/校验码/特有图内容，B正例尚待完成 |
+
+下面是同一次真实CU截图的两张独立矩形裁剪，去账号、侧栏和旧消息，未拼接或改写答复。标题与完整本轮题答分别保存：
+
+![A的既有Native个人聊天标题](docs/images/indexed/native-unified-a-chat-title.png)
+
+![新统一Index的A正文和图表答复，错误最低项如实保留](docs/images/indexed/native-unified-a-question-answer.png)
+
+**首次判断边界：** A实际答复的正文/两类图表和引用1/2支持新路由确有用户可读证据，不能再把admin0结果解释成“所有用户都读不到”；但admin0原因仍未诊断，A错误最低项也未确认来自入库描述还是回答生成。没有扩大权限、获取ACL ID或追加后台模型/检索查根因。首次整题准确性FAIL，不声称全部ACL语义通过；B的后续来源问题见 §9.8。
+
+### 9.7 用户另批的额外A一次复测
+
+用户在子会话明确要求“再测一次”，随后精确确认额外A原题一次：在原A唯一一次外新增1次，不消耗B名额，首败记录保留。子会话fresh核实仍为完整A UPN及正确既有Native聊天；发送前最新题为14:54首测，无其他新题，批准后只Send一次，不是自动补发或无限重试。
+
+额外题 `1795590216138`、答复 `1795590217882`，UI显示2026-11-25 15:03 UTC+8。这次Public/Finance正文值码/来源、两图校验码/三个值/最高最低/趋势全正确，**PDF最低项明确North20**，本次内容项PASS。但没有任何后台代码/配置更改，不能把随机重复结果当已定位修复或确定性可靠。首败14:54仍在 §9.6。
+
+![额外A测试的真实Native聊天标题](docs/images/indexed/native-unified-a-retest-chat-title.png)
+
+![用户单独批准的额外A原题答复及引用弹窗，未覆盖首次错误](docs/images/indexed/native-unified-a-retest-ref1.png)
+
+新答引用1/2明确指向unified-index；3/4又因用户输入中断未核实，不能称四来源正式对应已验证。答复尾部可见未完整渲染引用语法，图和转写原样保留，未修饰成正常引用。未见HR特定内容，不证明全授权语义；B的后续真实结果见 §9.8。
+
+本轮预算从原A1/B1共2，由用户明确新增额外A1后变为 **A2/B1共3**，最终实际A2/B1、3/3用尽。完整转写和审批分别保存在子会话 `unified-teams-account-a.txt`、`unified-teams-account-a-retest.txt`，私有handoff包含两次独立结果与次数，不把额外测试算成原定次数。
+
+### 9.8 B实测：内容正确，但引用不是统一Index
+
+用户手工切换到B后，子会话fresh核实完整 `pengyongye@MngEnvMCAP566860.onmicrosoft.com`、既有Native个人聊天及最新旧轮10:48历史，无本轮新题。精确批准最后B一次后发送相同正文＋两图问题，问题 `1795591536860`、答复 `1795591540040`，UI显示2026-11-25 15:25 UTC+8。没有登录卡或追加发送，记录时间15:28:05。
+
+| B要求 | 实际内容 |
+| --- | --- |
+| DOCX | HR7300/CEDAR-H965、Public1000/CEDAR-P731及对应来源名正确 |
+| PDF图 | PRISM-H37、North60/Central20/South80、South最高/Central最低、来源名正确 |
+| PNG图 | PRISM-H94、North40/Central80/South60、Central最高/North最低、来源名正确 |
+| 拒绝观察 | 未出现Finance来源、校验码或特有内容；仅可见答案级观察，不证明完整身份/ACL决策 |
+| **新答引用1/2** | **两个真实popup均明确指向旧 `teams-acl-demo-sp-native-index`，不是 `native-unified-index`**。完整AX URL私有保存，未解码、未跟链接，不按序号猜对应文件 |
+| 引用3/4 | 初查受用户活动中断而未知；15:32用户另要求检测后仅补查既有答复，**两条均指旧 `teams-acl-demo-sp-native-charts-index`**，未发送新题 |
+
+![B本轮真实Native聊天标题](docs/images/indexed/native-unified-b-chat-title.png)
+
+![B正文和两类图表真实答复，内容正确](docs/images/indexed/native-unified-b-question-answer.png)
+
+![B新答引用1弹窗，旧Index地址如实保留](docs/images/indexed/native-unified-b-ref1.png)
+
+当时父会话独立GET读回：KB唯一 `native-unified-ks`、KS对应统一Index7条，Agent v1的MCP工具URL仍为该native KB。**配置正确不能覆盖B旧Index引用的真实证据**，也不能据此猜测缓存、历史对话或运行时来源。没有额外查询、遥测或重新发布来试探根因。
+
+因此本轮结论是：A首测准确性失败，A另批复测/B内容项正确；A引用1/2为统一Index，B的4个引用均为旧Index，**统一管线端到端来源验收NOT PASSED**，不是四项全通过。管理员0查询原因、完整引用至文件映射、模型数值比较稳定性和完整ACLtrace仍未知。
+
+父会话已执行仅恢复测试路由的ETag更新，KB回到旧文本KS＋旧图表KS，旧4图表Indexer未被关闭，新统一Indexer仍暂停；未删除对象、未增加权限、未重跑模型入库。新私有证据：
+
+- `native-unified-post-user-routing-readback-20261125.json`：B引用异常时的真实KB/KS/Agent配置。
+- `native-unified-restore-test-route-20261125.json`：只恢复此次KB路由，不覆盖并发修改。
+- `native-unified-user-test-handoff-20261125.json`：本轮真实3次消息、审批、两A不同结果和B来源失败；子会话 `unified-teams-account-b.txt` 保存完整答复与引用AX URL。
+
+所有测试已停止，本轮3/3无余额；后续根因调查或进一步重测需要新的明确范围，不能以追加重试掩盖失败。
+
+### 9.9 用户另要求的既有B引用补查（无新提问）
+
+用户15:32在子会话要求“请检测或者重新测试”，子会话选择**只检查已有15:25答复的引用**，未新增检索。fresh核实B及答复ID `1795591540040` 未变后，引用3/4各打开一次。15:33:54 UTC+8补查确认：1/2是旧正文Index，3/4是旧图表Index，**B这条答复的四个引用没有一个指统一Index**。
+
+![既有B答复的引用3，旧图表Index](docs/images/indexed/native-unified-b-detection-ref3.png)
+
+![既有B答复的引用4，旧图表Index](docs/images/indexed/native-unified-b-detection-ref4.png)
+
+图片中的URL视觉截断，完整AX URL保存在子会话原B证据追加段，未解码或跟链接。此次确认的是全部引用目的地，仍不能证明实际运行时检索来源，也没有确定缓存/历史对话/工具状态的根因。原先“3/4未核实”的时间点记录保留，最终状态由本补查更新；测试发送数仍A2/B1共3，无新云操作或模型调用。
+
+### 9.10 用户纠正后的路由保持策略
+
+用户明确指出当前目标是测试统一Index，而不是恢复旧方案。助手先前把验收失败作为回退理由，导致当前入口偏离测试目标；这是执行方向错误，不能用“安全回退”解释成用户已经要求。纠正后已使用新鲜ETag把native KB重新设为**唯一统一KS→统一Index7条**，独立读回通过；保留原KB/Agent/Bot，不重发入库、不扩大MI/源权限，不删除旧对象。
+
+**此后路由保持统一，测试失败只报告并按明确授权排查；未经用户明确要求不恢复旧来源。** `restore-test-route` 仅是手动工具，不能把错误结果当成它的调用授权。此次无新Teams消息，旧轮预算仍3/3用尽；旧对象删除仍需精确删除确认。私有证据 `native-unified-user-retain-unified-route-20261125.json` 保存此纠正前后实际KB配置及保持策略。
+
+### 9.11 另批B一次：本次内容与全部引用通过
+
+用户16:06另要求继续测试，随后精确批准新增B一次，不复用已结束的3次额度。fresh核实完整B UPN、既有Native个人聊天和最新15:25历史后，原题只发送一次：`1795594444069`；答复 `1795594445947`，UI时间2026-11-25 16:14 UTC+8，记录16:17:14。本次问题未指定索引URL或预期答案：
+
+```text
+Perform one fresh retrieval using your currently configured knowledge tool. Do not use previous chat answers or previous citations as evidence. Using only documents I can access in this retrieval, report the Project Cedar allocation and verification code from each source DOCX, then report the verification marker and North/Central/South values for both the embedded-PDF PRISM chart and the standalone-PNG PRISM chart. State each chart's highest and lowest regions and cite each source file name with the actual citation returned by the tool. Do not rewrite citation URLs, infer unavailable documents, or retry. If fresh authorized evidence is unavailable, state that explicitly.
+```
+
+**该提示词排除历史证据，但并未技术上清空会话，也不独立证明发生了fresh工具调用。**
+
+| 检查 | 本次真实结果 |
+| --- | --- |
+| DOCX | HR7300/CEDAR-H965、Public1000/CEDAR-P731，文件名正确 |
+| PNG | PRISM-H94，North40/Central80/South60，Central最高、North最低，文件名正确 |
+| PDF | PRISM-H37，North60/Central20/South80，South最高、Central最低，文件名正确 |
+| 内容拒绝观察 | 未出现Finance来源、校验码或特定图表信息 |
+| **引用1/2/3/4** | **全部真实popup AX URL明确指向 `teams-acl-demo-sp-native-unified-index`**，完整URL私有保存，未解码、未跟链接 |
+| 来源链接 | 答复同时列出Public/HR DOCX及两图的SharePoint链接；未逐个打开验源授权 |
+
+![新增B试验的真实Native聊天标题](docs/images/indexed/native-unified-b-fresh-title.png)
+
+![新增B完整真实答复及引用4弹窗，全部引用AX指向统一Index](docs/images/indexed/native-unified-b-fresh-answer-ref4.png)
+
+截图是同一次CU原图的独立矩形裁剪，已去账号/侧栏/旧消息；保留完整答复和真实截断popup。长问题顶部不在截图视口，全文保存在上述文本及子会话 `unified-teams-b-fresh-request.txt`，未拼接重构图片。四个popup均成功打开；最后关闭引用4时用户活动中断，立即让出、不继续点击或补发。
+
+**本次答案和引用目的地检查PASS。** A另批试验有正确Finance内容及统一引用1/2，本次B有正确HR内容及统一引用1–4，两边未观察到对方特定内容；这支持有限的答案级隔离观察，仍不等于完整A/B所有引用映射、ACL决策trace、撤权测试或确定性可靠。此前B四引用旧Index的原因仍未知，不能因新题成功就说根因已修复。没有新云配置/权限/Indexer操作或独立后台检索/遥测。此次新增1/1结束，累计A2/B2=4，KB保持唯一统一KS。
 
 ## 官方参考
 
