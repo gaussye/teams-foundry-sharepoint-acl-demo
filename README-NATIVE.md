@@ -34,40 +34,41 @@
 
 ## 2. 架构与权限流程
 
-### 2.1 最新统一架构
+### 2.1 最新生产级架构（2026-12-01 已部署）
 
-最新保存状态为 **2026-11-25**：一个 Data source 限定三个库，一个原生 Indexer 与 Skillset 将 **3 DOCX + 2 PDF + 2 PNG** 写入同一个统一 Index（7 条记录）；既有 Native KB 仅引用统一 KS，复用原 Agent、Bot、模型及身份。以下是部署记录示意，**不是本次重新运行或实时遥测**。
+最新部署状态为 **2026-12-01**（详见第 10 节）：单 Data source（3 条 `includeLibrary`）+ 单生产 Indexer（`PT15M` 增量、`allowSkillsetToReadFileData: true`）+ 生产 Skillset（`ContentUnderstandingSkill` 500-token 语义分块 + `gpt-4.1-mini` 内置图表描述 + `AzureOpenAIEmbeddingSkill` 3072 维向量 + `indexProjections` Chunk 级 ACL 透传）写入 `teams-acl-demo-sp-native-prod-index`；既有 Native KB 已通过 ETag 切换至唯一 `teams-acl-demo-sp-native-prod-ks`，复用原 Agent、Bot 与身份。
 
-![Native 最新统一系统架构：单 Data source、Indexer、Skillset 和 Index，正文/图片描述及权限分离](docs/images/indexed/native-unified-architecture.png)
+![Native 生产级系统架构：Content Understanding 语义分块、3072 维向量混合检索与 Chunk 级 ACL 隔离](docs/images/indexed/native-prod-architecture.png)
 
-[动态图](docs/images/indexed/native-unified-architecture.gif) · [可编辑 Excalidraw 源文件](docs/images/indexed/native-unified-architecture.excalidraw)
+[动态图](docs/images/indexed/native-prod-architecture.gif) · [可编辑 Excalidraw 源文件](docs/images/indexed/native-prod-architecture.excalidraw)  
+*(历史 2026-11-25 测试级统一架构保留对照：[PNG](docs/images/indexed/native-unified-architecture.png) · [GIF](docs/images/indexed/native-unified-architecture.gif) · [Excalidraw](docs/images/indexed/native-unified-architecture.excalidraw))*
 
 ### 2.2 入库与查询流程
 
 ```mermaid
 flowchart TD
-    subgraph INGEST["入库：原生读取内容和 ACL；当前 Indexer 暂停、无调度"]
+    subgraph INGEST["生产原生入库：PT15M 增量 · Content Understanding + Embedding + indexProjections"]
         SMI["Search 系统 MI → 既有 FIC → 采集应用"]
         SP["Public / Finance / HR 三库<br/>3 DOCX + 2 PDF + 2 PNG"]
-        DS["native-unified-ds<br/>3 条 includeLibrary；不授予权限"]
-        IX["native-unified-indexer<br/>正文提取 + normalized_images"]
-        VIS["GenAI Prompt Skill<br/>既有视觉模型生成图片描述"]
-        MERGE["Text Merge Skill<br/>保留正文 + AI-generated 图片描述"]
-        INDEX["native-unified-index：7 条记录<br/>一源文件一记录，无 OCR / embedding / 额外分块"]
+        DS["native-prod-ds<br/>3 条 includeLibrary；不授予权限"]
+        IX["native-prod-indexer<br/>allowSkillsetToReadFileData=true"]
+        CU["ContentUnderstandingSkill<br/>500-token 语义分块 + gpt-4.1-mini 图表描述"]
+        EMB["AzureOpenAIEmbeddingSkill<br/>text-embedding-3-large (3072d) 逐 Chunk 向量化"]
+        PROJ["indexProjections<br/>skipIndexingParentDocuments · 逐 Chunk 展开"]
+        INDEX["native-prod-index：HNSW 向量 + 全文 + Semantic<br/>vectorIndexSize 87KB · ACL 与向量字段不可返回"]
         SMI --> SP --> DS --> IX
-        IX -->|"原正文"| MERGE
-        IX -->|"仅图片及固定指令"| VIS --> MERGE
-        MERGE -->|"unifiedContent → content"| INDEX
-        IX -->|"直接映射 userIds / groupIds / 路径 / 站点；不经模型"| INDEX
+        IX -->|"file_data"| CU --> EMB --> PROJ --> INDEX
+        IX -->|"原生 userIds / groupIds / 路径 / 站点（绝不经模型）"| PROJ
     end
-    subgraph QUERY["查询：同一 Native Agent / KB；当前唯一统一 KS"]
+    subgraph QUERY["查询：同一 Native Agent / KB；当前唯一生产 KS"]
         USER["A / B Teams 个人聊天"]
-        AGENT["native Bot → native Agent"]
+        AGENT["native Bot → native Agent（无需重发）"]
         PMI["Foundry 项目 MI<br/>Search 服务访问身份"]
-        KB["MCP → native KB → native-unified-ks"]
-        ACL["Search 用户 / 组权限检查"]
-        ANSWER["授权正文及图片描述<br/>→ 生成模型 → 答案和来源引用"]
-        USER --> AGENT --> KB --> ACL --> ANSWER
+        KB["MCP → native KB → native-prod-ks"]
+        VEC["查询端 Vectorizer<br/>text-embedding-3-large 自动转向量"]
+        ACL["混合检索 (BM25 + HNSW + Semantic)<br/>+ Fail-Closed ACL 过滤"]
+        ANSWER["授权 Chunk 与页码证据<br/>→ gpt-4.1-mini → 答案和来源引用"]
+        USER --> AGENT --> KB --> VEC --> ACL --> ANSWER
         PMI -->|"服务认证"| KB
         USER -.->|"可信用户授权上下文；完整传递轨迹待审计"| ACL
         SMI -.->|"注册的采集应用用于 SharePoint 站点组解析"| ACL
@@ -75,9 +76,9 @@ flowchart TD
     end
 ```
 
-图片描述模型用于**入库内容提取**，Agent 模型用于**查询后回答**，两次职责不同；ACL 不由任何模型生成或判断。查询服务身份、来源采集身份和最终用户文档权限也不能混用。
+入库侧的 Content Understanding（`gpt-4.1-mini`）与 Embedding（`text-embedding-3-large`）仅用于**内容解析与向量化**，Agent 模型用于**查询后回答**，职责分离；ACL 经 `indexProjections` 直接透传至每个 Chunk，绝不经任何模型生成或判断。查询服务身份、来源采集身份和最终用户文档权限同样三层分离。
 
-**当前边界：** 新统一 Indexer 暂停且无计划，旧对象保留但 KB 不自行回退旧 KS。最新 B 本次内容及四个引用指向统一 Index；A 首次最低项错误、B 早期旧引用失败仍保留。不是全部 A/B 引用、稳定性、撤权或完整 ACL 决策审计通过，详见 §9.6–9.11。
+**当前边界：** 生产 Indexer 已启用 `PT15M` 增量调度；原 `native-unified-*` 对象完整保留供一键 `rollback`。显式拒绝视频扩展名（视频后续另建异步 Push 流水线）。Teams 端 A/B 针对生产索引的端到端问答实测待执行；此前 2026-11-25 统一管线 A/B 实测记录保留于 §9.6–9.11。
 
 ### 2.3 原始 DOCX 基线（历史）
 
@@ -704,10 +705,35 @@ Perform one fresh retrieval using your currently configured knowledge tool. Do n
 
 **本次答案和引用目的地检查PASS。** A另批试验有正确Finance内容及统一引用1/2，本次B有正确HR内容及统一引用1–4，两边未观察到对方特定内容；这支持有限的答案级隔离观察，仍不等于完整A/B所有引用映射、ACL决策trace、撤权测试或确定性可靠。此前B四引用旧Index的原因仍未知，不能因新题成功就说根因已修复。没有新云配置/权限/Indexer操作或独立后台检索/遥测。此次新增1/1结束，累计A2/B2=4，KB保持唯一统一KS。
 
+## 10. 生产级配置部署与验证（Content Understanding + Vector 混合检索）
+
+当前已部署的 `native-unified-*`（第 9 节）为测试级配置（整文件单记录、无分块、无向量检索、无定时增量同步）。[`scripts/native_production.py`](scripts/native_production.py) 已完成面向生产的文档与图片入库管线部署与切换（Search REST API `2026-10-01`，隔离前缀 `teams-acl-demo-sp-native-prod-*`，原有 POC 对象保留供随时回滚）：
+
+- **版面提取 + 语义分块 + 内置图表描述**：使用 GA 的 `#Microsoft.Skills.Util.ContentUnderstandingSkill`（`method: "semantic"`, `unit: "tokens"`, `maximumLength: 500`，`modelName`/`modelDeployment`: `gpt-4.1-mini`），通过 `#Microsoft.Azure.Search.AIServicesByIdentity`（Search 系统 MI `2f5a902a-2160-4107-93ef-7cd20f88760d`，已具备 `Cognitive Services User` 与 `Cognitive Services OpenAI User`）绑定 `admin-3283-resource`；Indexer 开启 `allowSkillsetToReadFileData: true`。
+- **混合检索（向量 + 全文 + 语义排序）**：在 `/document/text_sections/*` 串接 `#Microsoft.Skills.Text.AzureOpenAIEmbeddingSkill`（`text-embedding-3-large` / 3072 维），Index 配置 HNSW profile（`native-prod-hnsw-profile`）与 `azureOpenAI` 查询端 Vectorizer（`native-prod-aoai-vectorizer`）。
+- **Chunk 级 ACL 完整透传**：通过 `indexProjections`（`projectionMode: "skipIndexingParentDocuments"`、`parentKeyFieldName: "parentId"`）将 `content`、`text_vector`、页码（`pageNumberFrom`/`pageNumberTo`/`ordinalPosition`）、来源链接与 SharePoint ACL（`userIds`、`groupIds`、`SharePointSiteUrl`、`metadata_spo_item_path`）投影到每个 Chunk；ACL 字段均不可返回且绝不传入任何 Skill/模型，不配置 `knowledgeStore`。
+- **生产调度与格式边界**：已启用 `PT15M` 增量同步、`batchSize: 4`、有界容错（`maxFailedItems: 5`、`maxFailedItemsPerBatch: 1`）；显式拒绝 `.mp4`/`.mov` 等视频扩展名（视频后续另建异步流水线）。
+- **实测部署与入库结果（2026-12-01）**：
+  - `preflight` → `deploy` → `ingest` → `cutover` 全阶段通过，证据位于 `.azure/indexed/native-prod-{preflight,deploy,ingest,cutover}.json`。
+  - Indexer 执行 `status: success`，`itemsProcessed: 7`，`itemsFailed: 0`，`errors: []`，耗时 40 秒。
+  - Index 统计：`documentCount: 7`，`storageSize: 420,449` bytes，**`vectorIndexSize: 87,192` bytes**（3072 维向量索引已真实写入）。
+  - 查询端 Vectorizer 实测：对 `teams-acl-demo-sp-native-prod-index` 发起 `vectorQueries (kind: "text")` 混合查询返回 HTTP 200 且无用户 token 时返回 `[]`（验证查询端向量化正常且 fail-closed ACL 生效）。
+  - KB 切换：`teams-acl-demo-sp-native-kb` 已通过 ETag 并发守卫切换为唯一 `teams-acl-demo-sp-native-prod-ks`（ETag `"0x8DF4F5DE85ED210"`），Foundry Agent / Teams 入口无需重发；随时可用 `python -B .\scripts\native_production.py rollback --execute-approved` 切回。
+
+```powershell
+# 本地输出生产配置 JSON 与单元测试
+python -B .\scripts\native_production.py definitions
+python -B -m unittest discover -s tests -p "test_native_production.py" -v
+```
+
+> **状态：** 生产管线已完成云端部署、7 份文档向量入库与 KB 切换；Teams 端 A/B 用户端到端实测待用户切换演示账号并确认发送测试消息后执行。
+
 ## 官方参考
 
 - [SharePoint Indexer及CA限制](https://learn.microsoft.com/en-us/azure/search/search-how-to-index-sharepoint-online)
 - [原生ACL摄取、字段投影与站点组查询](https://learn.microsoft.com/en-us/azure/search/search-indexer-sharepoint-access-control-lists)
+- [Azure Content Understanding Skill（语义分块与图片描述）](https://learn.microsoft.com/en-us/azure/search/cognitive-search-skill-content-understanding)
+- [SharePoint 文档接入 Content Understanding](https://learn.microsoft.com/en-us/azure/search/search-how-to-use-content-understanding-sharepoint)
 - [查询时ACL执行](https://learn.microsoft.com/en-us/azure/search/search-query-access-control-rbac-enforcement)
 - [Foundry Agent连接KB](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/foundry-iq-connect)
 - [图片提取与OCR的不同职责](https://learn.microsoft.com/en-us/azure/search/cognitive-search-concept-image-scenarios)
