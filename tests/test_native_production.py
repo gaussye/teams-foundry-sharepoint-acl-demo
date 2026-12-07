@@ -67,8 +67,8 @@ class NativeProductionConfigurationTests(unittest.TestCase):
         self.assertEqual(cu_skill["inputs"], [{"name": "file_data", "source": "/document/file_data"}])
         self.assertEqual(cu_skill["chunkingProperties"], {
             "method": "semantic", "unit": "tokens", "maximumLength": 500})
-        self.assertEqual(cu_skill["modelName"], "gpt-4.1-mini")
-        self.assertEqual(cu_skill["modelDeployment"], "gpt-4.1-mini")
+        self.assertEqual(cu_skill["modelName"], "gpt-6-luna")
+        self.assertEqual(cu_skill["modelDeployment"], "gpt-6-luna")
 
         self.assertEqual(embed_skill["@odata.type"], "#Microsoft.Skills.Text.AzureOpenAIEmbeddingSkill")
         self.assertEqual(embed_skill["context"], "/document/text_sections/*")

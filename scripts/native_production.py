@@ -42,7 +42,7 @@ KS = PREFIX + "-ks"
 EVIDENCE = Path(__file__).resolve().parents[1] / ".azure" / "indexed"
 
 DEFAULT_FOUNDRY_URI = "https://admin-3283-resource.services.ai.azure.com"
-DEFAULT_DESCRIPTION_MODEL = "gpt-4.1-mini"
+DEFAULT_DESCRIPTION_MODEL = "gpt-6-luna"
 DEFAULT_EMBEDDING_MODEL = "text-embedding-3-large"
 DEFAULT_EMBEDDING_DIMENSIONS = 3072
 DEFAULT_SCHEDULE_INTERVAL = "PT15M"

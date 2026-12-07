@@ -36,7 +36,7 @@
 
 ### 2.1 最新生产级架构（2026-12-01 已部署）
 
-最新部署状态为 **2026-12-01**（详见第 10 节）：单 Data source（3 条 `includeLibrary`）+ 单生产 Indexer（`PT15M` 增量、`allowSkillsetToReadFileData: true`）+ 生产 Skillset（`ContentUnderstandingSkill` 500-token 语义分块 + `gpt-4.1-mini` 内置图表描述 + `AzureOpenAIEmbeddingSkill` 3072 维向量 + `indexProjections` Chunk 级 ACL 透传）写入 `teams-acl-demo-sp-native-prod-index`；既有 Native KB 已通过 ETag 切换至唯一 `teams-acl-demo-sp-native-prod-ks`，复用原 Agent、Bot 与身份。
+最新部署状态为 **2026-12-01**（详见第 10 节）：单 Data source（3 条 `includeLibrary`）+ 单生产 Indexer（`PT15M` 增量、`allowSkillsetToReadFileData: true`）+ 生产 Skillset（`ContentUnderstandingSkill` 500-token 语义分块 + `gpt-6-luna` 内置图表描述 + `AzureOpenAIEmbeddingSkill` 3072 维向量 + `indexProjections` Chunk 级 ACL 透传）写入 `teams-acl-demo-sp-native-prod-index`；既有 Native KB 已通过 ETag 切换至唯一 `teams-acl-demo-sp-native-prod-ks`，复用原 Agent、Bot 与身份。
 
 ![Native 生产级系统架构：Content Understanding 语义分块、3072 维向量混合检索与 Chunk 级 ACL 隔离](docs/images/indexed/native-prod-architecture.png)
 
@@ -52,7 +52,7 @@ flowchart TD
         SP["Public / Finance / HR 三库<br/>3 DOCX + 2 PDF + 2 PNG"]
         DS["native-prod-ds<br/>3 条 includeLibrary；不授予权限"]
         IX["native-prod-indexer<br/>allowSkillsetToReadFileData=true"]
-        CU["ContentUnderstandingSkill<br/>500-token 语义分块 + gpt-4.1-mini 图表描述"]
+        CU["ContentUnderstandingSkill<br/>500-token 语义分块 + gpt-6-luna 图表描述"]
         EMB["AzureOpenAIEmbeddingSkill<br/>text-embedding-3-large (3072d) 逐 Chunk 向量化"]
         PROJ["indexProjections<br/>skipIndexingParentDocuments · 逐 Chunk 展开"]
         INDEX["native-prod-index：HNSW 向量 + 全文 + Semantic<br/>vectorIndexSize 87KB · ACL 与向量字段不可返回"]
@@ -76,7 +76,7 @@ flowchart TD
     end
 ```
 
-入库侧的 Content Understanding（`gpt-4.1-mini`）与 Embedding（`text-embedding-3-large`）仅用于**内容解析与向量化**，Agent 模型用于**查询后回答**，职责分离；ACL 经 `indexProjections` 直接透传至每个 Chunk，绝不经任何模型生成或判断。查询服务身份、来源采集身份和最终用户文档权限同样三层分离。
+入库侧的 Content Understanding（`gpt-6-luna`）与 Embedding（`text-embedding-3-large`）仅用于**内容解析与向量化**，Agent 模型用于**查询后回答**，职责分离；ACL 经 `indexProjections` 直接透传至每个 Chunk，绝不经任何模型生成或判断。查询服务身份、来源采集身份和最终用户文档权限同样三层分离。
 
 **当前边界：** 生产 Indexer 已启用 `PT15M` 增量调度；原 `native-unified-*` 对象完整保留供一键 `rollback`。显式拒绝视频扩展名（视频后续另建异步 Push 流水线）。Teams 端 A/B 针对生产索引的端到端问答实测待执行；此前 2026-11-25 统一管线 A/B 实测记录保留于 §9.6–9.11。
 
@@ -709,7 +709,7 @@ Perform one fresh retrieval using your currently configured knowledge tool. Do n
 
 当前已部署的 `native-unified-*`（第 9 节）为测试级配置（整文件单记录、无分块、无向量检索、无定时增量同步）。[`scripts/native_production.py`](scripts/native_production.py) 已完成面向生产的文档与图片入库管线部署与切换（Search REST API `2026-10-01`，隔离前缀 `teams-acl-demo-sp-native-prod-*`，原有 POC 对象保留供随时回滚）：
 
-- **版面提取 + 语义分块 + 内置图表描述**：使用 GA 的 `#Microsoft.Skills.Util.ContentUnderstandingSkill`（`method: "semantic"`, `unit: "tokens"`, `maximumLength: 500`，`modelName`/`modelDeployment`: `gpt-4.1-mini`），通过 `#Microsoft.Azure.Search.AIServicesByIdentity`（Search 系统 MI `2f5a902a-2160-4107-93ef-7cd20f88760d`，已具备 `Cognitive Services User` 与 `Cognitive Services OpenAI User`）绑定 `admin-3283-resource`；Indexer 开启 `allowSkillsetToReadFileData: true`。
+- **版面提取 + 语义分块 + 内置图表描述**：使用 GA 的 `#Microsoft.Skills.Util.ContentUnderstandingSkill`（`method: "semantic"`, `unit: "tokens"`, `maximumLength: 500`，`modelName`/`modelDeployment`: `gpt-6-luna`），通过 `#Microsoft.Azure.Search.AIServicesByIdentity`（Search 系统 MI `2f5a902a-2160-4107-93ef-7cd20f88760d`，已具备 `Cognitive Services User` 与 `Cognitive Services OpenAI User`）绑定 `admin-3283-resource`；Indexer 开启 `allowSkillsetToReadFileData: true`。
 - **混合检索（向量 + 全文 + 语义排序）**：在 `/document/text_sections/*` 串接 `#Microsoft.Skills.Text.AzureOpenAIEmbeddingSkill`（`text-embedding-3-large` / 3072 维），Index 配置 HNSW profile（`native-prod-hnsw-profile`）与 `azureOpenAI` 查询端 Vectorizer（`native-prod-aoai-vectorizer`）。
 - **Chunk 级 ACL 完整透传**：通过 `indexProjections`（`projectionMode: "skipIndexingParentDocuments"`、`parentKeyFieldName: "parentId"`）将 `content`、`text_vector`、页码（`pageNumberFrom`/`pageNumberTo`/`ordinalPosition`）、来源链接与 SharePoint ACL（`userIds`、`groupIds`、`SharePointSiteUrl`、`metadata_spo_item_path`）投影到每个 Chunk；ACL 字段均不可返回且绝不传入任何 Skill/模型，不配置 `knowledgeStore`。
 - **生产调度与格式边界**：已启用 `PT15M` 增量同步、`batchSize: 4`、有界容错（`maxFailedItems: 5`、`maxFailedItemsPerBatch: 1`）；显式拒绝 `.mp4`/`.mov` 等视频扩展名（视频后续另建异步流水线）。
