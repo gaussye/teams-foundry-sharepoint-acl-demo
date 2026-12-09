@@ -157,6 +157,123 @@ class EvalRunnerTests(unittest.TestCase):
         self.assertEqual(body["modes"], ["bm25", "kb"])
         self.assertEqual(body["mode_results"]["kb"]["summary"]["acl_leakage_total"], 0)
 
+    def test_interactive_token_endpoint_and_jwt_decoder(self):
+        import base64
+        import json
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from scripts import eval_ui
+
+        payload = base64.urlsafe_b64encode(
+            json.dumps({"upn": "gaussye@MngEnvMCAP566860.onmicrosoft.com", "aud": "https://search.azure.com", "exp": 1800000000}).encode()
+        ).decode().rstrip("=")
+        fake_jwt = f"eyJhbGciOiJSUzI1NiJ9.{payload}.sig"
+        claims = eval_ui._decode_jwt_claims(fake_jwt)
+        self.assertEqual(claims["upn"], "gaussye@MngEnvMCAP566860.onmicrosoft.com")
+        self.assertEqual(claims["aud"], "https://search.azure.com")
+
+        client = TestClient(eval_ui.app)
+        with patch.object(
+            eval_ui,
+            "acquire_interactive_search_token",
+            return_value={
+                "persona": "user_a",
+                "access_token": fake_jwt,
+                "upn": "gaussye@MngEnvMCAP566860.onmicrosoft.com",
+                "oid": "oid-a",
+                "aud": "https://search.azure.com",
+                "expires_at": "2027-01-15T08:00:00+00:00",
+            },
+        ):
+            ok_resp = client.post("/api/auth/interactive-token", json={"persona": "user_a"})
+            self.assertEqual(ok_resp.status_code, 200)
+            self.assertEqual(ok_resp.json()["access_token"], fake_jwt)
+            self.assertEqual(ok_resp.json()["upn"], "gaussye@MngEnvMCAP566860.onmicrosoft.com")
+
+        bad_resp = client.post("/api/auth/interactive-token", json={"persona": "user_c"})
+        self.assertEqual(bad_resp.status_code, 422)
+
+    def test_layer2_llm_judge_integration_and_gates(self):
+        from scripts.eval_runner import (
+            Layer2LLMJudgeEvaluator,
+            build_context_text,
+            is_reasoning_model_name,
+        )
+
+        self.assertTrue(is_reasoning_model_name("gpt-6.1-sol"))
+        self.assertTrue(is_reasoning_model_name("gpt-5"))
+        self.assertFalse(is_reasoning_model_name("gpt-4.1-mini"))
+
+        ctx = build_context_text([{"document_id": "a.docx", "relevance_score": 3.5, "content": "Budget 4200"}])
+        self.assertIn("a.docx", ctx)
+        self.assertIn("Budget 4200", ctx)
+
+        class _FakeGen:
+            def generate(self, *, query: str, context: str) -> str:
+                return f"Answer based on: {context[:40]}"
+
+        mock_judge = Layer2LLMJudgeEvaluator(
+            judge_model="gpt-6.1-sol",
+            answer_model="gpt-4.1-mini",
+            eval_e2e=True,
+            answer_generator=_FakeGen(),
+            retrieval_eval=lambda query, context: {"retrieval": 5.0, "retrieval_reason": "Exact match"},
+            groundedness_eval=lambda query, context, response: {"groundedness": 5.0, "groundedness_reason": "Fully grounded"},
+            relevance_eval=lambda query, response: {"relevance": 4.5, "relevance_reason": "Directly answers"},
+            completeness_eval=lambda response, ground_truth: {"response_completeness": 4.5, "response_completeness_reason": "All facts included"},
+        )
+
+        report = run_evaluation(
+            backend="offline",
+            modes=["kb"],
+            top_k=5,
+            enable_llm_judge=True,
+            judge_model="gpt-6.1-sol",
+            answer_model="gpt-4.1-mini",
+            llm_eval_e2e=True,
+            llm_max_queries=3,
+            llm_max_workers=2,
+            llm_judge=mock_judge,
+            save_report=False,
+        )
+        self.assertTrue(report["llm_judge_enabled"])
+        self.assertEqual(report["llm_judge_model"], "gpt-6.1-sol")
+        summary = report["mode_results"]["kb"]["summary"]
+        self.assertEqual(summary["llm_evaluated_count"], 3)
+        self.assertEqual(summary["llm_retrieval"], 5.0)
+        self.assertEqual(summary["llm_groundedness"], 5.0)
+        self.assertEqual(summary["llm_relevance"], 4.5)
+        self.assertEqual(summary["llm_completeness"], 4.5)
+        self.assertTrue(summary["quality_gates"]["llm_retrieval"])
+        self.assertTrue(summary["quality_gates"]["llm_groundedness"])
+        self.assertTrue(summary["overall_pass"])
+
+        # Low groundedness should trigger Layer 2 Bad Case diagnosis and fail gate
+        low_judge = Layer2LLMJudgeEvaluator(
+            judge_model="gpt-6.1-sol",
+            answer_model="gpt-4.1-mini",
+            eval_e2e=True,
+            answer_generator=_FakeGen(),
+            retrieval_eval=lambda query, context: {"retrieval": 4.0, "retrieval_reason": "Good"},
+            groundedness_eval=lambda query, context, response: {"groundedness": 2.0, "groundedness_reason": "Hallucinated"},
+            relevance_eval=lambda query, response: {"relevance": 4.0, "relevance_reason": "Relevant"},
+            completeness_eval=lambda response, ground_truth: {"response_completeness": 4.0, "response_completeness_reason": "Complete"},
+        )
+        fail_report = run_evaluation(
+            backend="offline",
+            modes=["kb"],
+            top_k=5,
+            enable_llm_judge=True,
+            llm_max_queries=2,
+            llm_max_workers=1,
+            llm_judge=low_judge,
+            save_report=False,
+        )
+        fail_summary = fail_report["mode_results"]["kb"]["summary"]
+        self.assertFalse(fail_summary["quality_gates"]["llm_groundedness"])
+        self.assertFalse(fail_summary["overall_pass"])
+        self.assertIn("Grounding / Hallucination", fail_report["mode_results"]["kb"]["per_query"][0]["diagnosis"])
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

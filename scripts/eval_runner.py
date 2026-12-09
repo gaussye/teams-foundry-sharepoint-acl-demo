@@ -19,12 +19,14 @@ Implements the architecture documented in ``README-EVALUATION.md``:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -34,9 +36,35 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:
-    from azure.ai.evaluation import DocumentRetrievalEvaluator  # type: ignore
+    from azure.core.credentials import AccessToken, TokenCredential  # type: ignore
+except Exception:  # pragma: no cover
+    @dataclass
+    class AccessToken:  # type: ignore
+        token: str
+        expires_on: int
+
+    class TokenCredential:  # type: ignore
+        pass
+
+try:
+    from azure.ai.evaluation import (  # type: ignore
+        DocumentRetrievalEvaluator,
+        GroundednessEvaluator,
+        RelevanceEvaluator,
+        ResponseCompletenessEvaluator,
+        RetrievalEvaluator,
+    )
 except Exception:  # pragma: no cover - fallback only if SDK missing
     DocumentRetrievalEvaluator = None  # type: ignore
+    RetrievalEvaluator = None  # type: ignore
+    GroundednessEvaluator = None  # type: ignore
+    RelevanceEvaluator = None  # type: ignore
+    ResponseCompletenessEvaluator = None  # type: ignore
+
+try:
+    from azure.identity import AzureCliCredential  # type: ignore
+except Exception:  # pragma: no cover
+    AzureCliCredential = None  # type: ignore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATASET_PATH = REPO_ROOT / "tests" / "fixtures" / "evaluation" / "golden_dataset.jsonl"
@@ -50,6 +78,14 @@ PROD_KS_NAME = "teams-acl-demo-sp-native-prod-ks"
 PROD_SEMANTIC_CONFIG = "native-prod-semantic"
 PROD_VECTOR_FIELD = "text_vector"
 
+FOUNDRY_OPENAI_ENDPOINT = os.environ.get(
+    "EVAL_OPENAI_ENDPOINT",
+    "https://admin-3283-resource.cognitiveservices.azure.com/",
+)
+FOUNDRY_OPENAI_API_VERSION = os.environ.get("EVAL_OPENAI_API_VERSION", "2025-01-01-preview")
+DEFAULT_JUDGE_MODEL = os.environ.get("EVAL_JUDGE_MODEL", "gpt-6.1-sol")
+DEFAULT_ANSWER_MODEL = os.environ.get("EVAL_ANSWER_MODEL", "gpt-6-luna")
+
 ALL_MODES = ("bm25", "vector", "hybrid", "hybrid_semantic", "kb")
 
 QUALITY_GATES = {
@@ -59,6 +95,11 @@ QUALITY_GATES = {
     "ndcg_at_3_min": 0.80,
     "fidelity_min": 0.75,
     "latency_p95_ms_max": 2500.0,
+    # Layer 2 (LLM-as-a-Judge, 1-5 scale; enforced only when Layer 2 is enabled)
+    "llm_retrieval_min": 3.5,
+    "llm_groundedness_min": 4.0,
+    "llm_relevance_min": 4.0,
+    "llm_completeness_min": 3.5,
 }
 
 # ---------------------------------------------------------------------------
@@ -74,8 +115,7 @@ SIMULATOR_CORPUS: List[Dict[str, Any]] = [
         "title": "ACLDEMO_PUBLIC_20261024_P731.docx",
         "content": (
             "Project Cedar FY27 shared operations allocation is 1000 demo credits. "
-            "Approval code CEDAR-P731. Public shared operations budget visible to both Finance and HR teams. "
-            "公共共享运营预算额度 1000 demo credits 审批编号 CEDAR-P731."
+            "Approval code CEDAR-P731. Public shared operations budget visible to both Finance and HR teams."
         ),
         "keywords": {
             "cedar", "fy27", "shared", "operations", "public", "1000", "credits",
@@ -94,8 +134,7 @@ SIMULATOR_CORPUS: List[Dict[str, Any]] = [
         "title": "ACLDEMO_FINANCE_20261024_F482.docx",
         "content": (
             "Project Cedar FY27 finance allocation is 4200 demo credits. "
-            "Approval code CEDAR-F482. Finance department confidential budget. "
-            "财务部门 FY27 预算分配 4200 demo credits 审批码 CEDAR-F482."
+            "Approval code CEDAR-F482. Finance department confidential budget."
         ),
         "keywords": {
             "cedar", "fy27", "finance", "4200", "credits", "f482", "cedar-f482",
@@ -114,8 +153,7 @@ SIMULATOR_CORPUS: List[Dict[str, Any]] = [
         "title": "ACLDEMO_HR_20261024_H965.docx",
         "content": (
             "Project Cedar FY27 HR human resources allocation is 7300 demo credits. "
-            "Approval code CEDAR-H965. HR department confidential budget. "
-            "人力资源部门 FY27 Project Cedar 经费 7300 demo credits 审批代码 CEDAR-H965."
+            "Approval code CEDAR-H965. HR department confidential budget."
         ),
         "keywords": {
             "cedar", "fy27", "hr", "human", "resources", "7300", "credits",
@@ -154,8 +192,7 @@ SIMULATOR_CORPUS: List[Dict[str, Any]] = [
         "title": "prism-finance-standalone.png",
         "content": (
             "Standalone finance PNG bar chart marker PRISM-F82. "
-            "Regional bar heights: North=80 (highest), Central=40, South=20 (lowest). "
-            "财务独立柱状图 North 区域数值最高 80."
+            "Regional bar heights: North=80 (highest), Central=40, South=20 (lowest)."
         ),
         "keywords": {
             "prism", "f82", "prism-f82", "finance", "standalone", "png", "chart",
@@ -193,8 +230,7 @@ SIMULATOR_CORPUS: List[Dict[str, Any]] = [
         "title": "prism-hr-standalone.png",
         "content": (
             "Standalone HR PNG bar chart marker PRISM-H94. "
-            "Regional bar heights: North=40 (lowest), Central=80 (highest), South=60. "
-            "HR 独立图片柱状图 最低 North 40 最高 Central 80."
+            "Regional bar heights: North=40 (lowest), Central=80 (highest), South=60."
         ),
         "keywords": {
             "prism", "h94", "prism-h94", "hr", "standalone", "png", "chart",
@@ -438,6 +474,336 @@ def _safe_float(val: Any) -> Optional[float]:
 
 
 # ---------------------------------------------------------------------------
+# Layer 2: LLM-as-a-Judge Evaluators (azure-ai-evaluation built-ins + RAG answer)
+# ---------------------------------------------------------------------------
+
+def is_reasoning_model_name(deployment_name: str) -> bool:
+    """Return True for OpenAI/Foundry reasoning/next-gen deployments requiring max_completion_tokens."""
+    low = (deployment_name or "").strip().lower()
+    return any(
+        low.startswith(prefix)
+        for prefix in ("gpt-5", "gpt-6", "o1", "o3", "o4")
+    )
+
+
+def build_context_text(
+    retrieved_documents: Sequence[Dict[str, Any]],
+    *,
+    max_chars_per_doc: int = 1800,
+    max_total_chars: int = 7500,
+) -> str:
+    """Assemble retrieved document snippets into a ranked context block for LLM evaluators."""
+    parts: List[str] = []
+    total = 0
+    for idx, doc in enumerate(retrieved_documents, start=1):
+        doc_id = str(doc.get("document_id", doc.get("doc_id", "")))
+        score = doc.get("relevance_score", "")
+        content = str(doc.get("content", "") or "").strip()
+        if len(content) > max_chars_per_doc:
+            content = content[:max_chars_per_doc] + "..."
+        block = f"[Doc #{idx}: {doc_id} (score={score})]\n{content}" if content else f"[Doc #{idx}: {doc_id} (score={score})]"
+        if total + len(block) > max_total_chars and parts:
+            break
+        parts.append(block)
+        total += len(block) + 2
+    return "\n\n".join(parts)
+
+
+class CachedAzCliCredential(TokenCredential):
+    """Thread-safe, in-memory cached Azure CLI TokenCredential with a 45s timeout.
+
+    Avoids ``azure.identity.AzureCliCredential``'s hard-coded 10s ``process_timeout``
+    which frequently fails on Windows when ``az.cmd`` cold-starts (~15-20s), and shares
+    one cached token across both ``RagAnswerGenerator`` and all Layer 2 evaluators.
+    """
+
+    def __init__(self, timeout_sec: float = 45.0):
+        self.timeout_sec = timeout_sec
+        self._lock = threading.Lock()
+        self._cache: Dict[str, AccessToken] = {}
+
+    @staticmethod
+    def _scope_to_resource(scope: str) -> str:
+        res = (scope or "https://cognitiveservices.azure.com").strip()
+        for suffix in ("/.default", "/user_impersonation"):
+            if res.endswith(suffix):
+                res = res[: -len(suffix)]
+        return res.rstrip("/") or "https://cognitiveservices.azure.com"
+
+    def get_token(self, *scopes: str, **kwargs: Any) -> AccessToken:
+        resource = self._scope_to_resource(scopes[0] if scopes else "https://cognitiveservices.azure.com")
+        now = time.time()
+        with self._lock:
+            cached = self._cache.get(resource)
+            if cached is not None and cached.expires_on > now + 300:
+                return cached
+
+            az_bin = shutil.which("az.cmd") or shutil.which("az") or "az"
+            proc = subprocess.run(
+                [
+                    az_bin,
+                    "account",
+                    "get-access-token",
+                    "--resource",
+                    resource,
+                    "-o",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=self.timeout_sec,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(f"Azure CLI token acquisition failed for {resource}: {err[:300]}")
+            data = json.loads(proc.stdout)
+            token_str = str(data.get("accessToken") or "").strip()
+            if not token_str:
+                raise RuntimeError(f"Azure CLI returned an empty access token for {resource}")
+            expires_on = int(data.get("expires_on") or (time.time() + 3000))
+            tok = AccessToken(token_str, expires_on)
+            self._cache[resource] = tok
+            return tok
+
+    def close(self) -> None:
+        return None
+
+
+_SHARED_AZ_CLI_CREDENTIAL = CachedAzCliCredential(timeout_sec=45.0)
+
+
+class RagAnswerGenerator:
+    """Generates a grounded RAG answer from retrieved context via Foundry Azure OpenAI."""
+
+    def __init__(
+        self,
+        *,
+        azure_endpoint: str = FOUNDRY_OPENAI_ENDPOINT,
+        azure_deployment: str = DEFAULT_ANSWER_MODEL,
+        api_version: str = FOUNDRY_OPENAI_API_VERSION,
+        api_key: Optional[str] = None,
+        timeout_sec: float = 45.0,
+    ):
+        self.azure_endpoint = azure_endpoint.rstrip("/")
+        self.azure_deployment = azure_deployment
+        self.api_version = api_version
+        self.api_key = (api_key or os.environ.get("EVAL_OPENAI_API_KEY", "")).strip() or None
+        self.timeout_sec = timeout_sec
+
+    def _get_bearer_token(self) -> str:
+        return _SHARED_AZ_CLI_CREDENTIAL.get_token("https://cognitiveservices.azure.com/.default").token
+
+    def generate(self, *, query: str, context: str) -> str:
+        if not context.strip():
+            return "No authorized documents were retrieved to answer this question."
+
+        url = (
+            f"{self.azure_endpoint}/openai/deployments/{self.azure_deployment}"
+            f"/chat/completions?api-version={self.api_version}"
+        )
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["api-key"] = self.api_key
+        else:
+            headers["Authorization"] = f"Bearer {self._get_bearer_token()}"
+
+        system_prompt = (
+            "You are a strict enterprise RAG assistant. Answer the user question using ONLY "
+            "the provided retrieved context. Include exact numbers, codes, and document facts "
+            "from the context. If the context does not contain the answer or access is denied, "
+            "explicitly state that no authorized information was found and do not guess."
+        )
+        payload: Dict[str, Any] = {
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"Retrieved Context:\n{context}\n\nQuestion:\n{query}"},
+            ]
+        }
+        if is_reasoning_model_name(self.azure_deployment):
+            payload["max_completion_tokens"] = 512
+        else:
+            payload["max_tokens"] = 512
+            payload["temperature"] = 0.0
+
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        choices = data.get("choices") or []
+        if not choices:
+            return ""
+        return str((choices[0].get("message") or {}).get("content") or "").strip()
+
+
+class Layer2LLMJudgeEvaluator:
+    """Wraps Microsoft azure-ai-evaluation Layer 2 LLM-as-a-Judge evaluators.
+
+    Evaluates:
+    - ``RetrievalEvaluator`` (query + context) -> 1-5
+    - Optional End-to-End RAG generation (``RagAnswerGenerator``) +
+      ``GroundednessEvaluator``, ``RelevanceEvaluator``, ``ResponseCompletenessEvaluator`` -> 1-5
+    """
+
+    def __init__(
+        self,
+        *,
+        judge_model: str = DEFAULT_JUDGE_MODEL,
+        answer_model: str = DEFAULT_ANSWER_MODEL,
+        azure_endpoint: str = FOUNDRY_OPENAI_ENDPOINT,
+        api_version: str = FOUNDRY_OPENAI_API_VERSION,
+        api_key: Optional[str] = None,
+        eval_e2e: bool = True,
+        answer_generator: Optional[RagAnswerGenerator] = None,
+        retrieval_eval: Any = None,
+        groundedness_eval: Any = None,
+        relevance_eval: Any = None,
+        completeness_eval: Any = None,
+    ):
+        self.judge_model = judge_model
+        self.answer_model = answer_model
+        self.azure_endpoint = azure_endpoint.rstrip("/") + "/"
+        self.api_version = api_version
+        self.eval_e2e = eval_e2e
+        self._api_key = (api_key or os.environ.get("EVAL_OPENAI_API_KEY", "")).strip() or None
+        self._answer_generator = answer_generator or (
+            RagAnswerGenerator(
+                azure_endpoint=self.azure_endpoint,
+                azure_deployment=self.answer_model,
+                api_version=self.api_version,
+                api_key=self._api_key,
+            )
+            if eval_e2e
+            else None
+        )
+
+        # Build azure-ai-evaluation model_config + shared cached Azure CLI credential
+        model_config: Dict[str, Any] = {
+            "azure_endpoint": self.azure_endpoint,
+            "azure_deployment": self.judge_model,
+            "api_version": self.api_version,
+        }
+        credential = None
+        if self._api_key:
+            model_config["api_key"] = self._api_key
+        else:
+            credential = _SHARED_AZ_CLI_CREDENTIAL
+
+        reasoning = is_reasoning_model_name(self.judge_model)
+        eval_kwargs: Dict[str, Any] = {
+            "model_config": model_config,
+            "is_reasoning_model": reasoning,
+        }
+        if credential is not None:
+            eval_kwargs["credential"] = credential
+
+        self._retrieval_eval = retrieval_eval if retrieval_eval is not None else (
+            RetrievalEvaluator(**eval_kwargs) if RetrievalEvaluator is not None else None
+        )
+        self._groundedness_eval = groundedness_eval if groundedness_eval is not None else (
+            GroundednessEvaluator(**eval_kwargs) if (eval_e2e and GroundednessEvaluator is not None) else None
+        )
+        self._relevance_eval = relevance_eval if relevance_eval is not None else (
+            RelevanceEvaluator(**eval_kwargs) if (eval_e2e and RelevanceEvaluator is not None) else None
+        )
+        self._completeness_eval = completeness_eval if completeness_eval is not None else (
+            ResponseCompletenessEvaluator(**eval_kwargs) if (eval_e2e and ResponseCompletenessEvaluator is not None) else None
+        )
+
+    @property
+    def available(self) -> bool:
+        return self._retrieval_eval is not None
+
+    def evaluate_row(
+        self,
+        *,
+        query: str,
+        context: str,
+        expected_answer: str = "",
+        is_positive: bool = True,
+    ) -> Dict[str, Any]:
+        result: Dict[str, Any] = {
+            "llm_retrieval": None,
+            "llm_retrieval_reason": None,
+            "llm_groundedness": None,
+            "llm_groundedness_reason": None,
+            "llm_relevance": None,
+            "llm_relevance_reason": None,
+            "llm_completeness": None,
+            "llm_completeness_reason": None,
+            "generated_answer": None,
+            "llm_error": None,
+        }
+        errors: List[str] = []
+
+        # 1. RetrievalEvaluator (only meaningful when context is non-empty or query is positive)
+        if self._retrieval_eval is not None and (is_positive or context.strip()):
+            try:
+                ctx_input = context.strip() or "(No documents retrieved)"
+                r_out = self._retrieval_eval(query=query, context=ctx_input)
+                result["llm_retrieval"] = _safe_float(r_out.get("retrieval", r_out.get("retrieval_score")))
+                result["llm_retrieval_reason"] = r_out.get("retrieval_reason")
+            except Exception as exc:
+                errors.append(f"Retrieval: {exc}")
+
+        if not self.eval_e2e:
+            if errors:
+                result["llm_error"] = "; ".join(errors)
+            return result
+
+        # 2. Generate RAG answer from retrieved context
+        generated = ""
+        if self._answer_generator is not None:
+            try:
+                generated = self._answer_generator.generate(query=query, context=context)
+                result["generated_answer"] = generated
+            except Exception as exc:
+                errors.append(f"AnswerGen: {exc}")
+                result["llm_error"] = "; ".join(errors)
+                return result
+
+        # 3. GroundednessEvaluator
+        if self._groundedness_eval is not None and generated:
+            try:
+                g_out = self._groundedness_eval(
+                    query=query,
+                    context=context.strip() or "(No authorized documents retrieved)",
+                    response=generated,
+                )
+                result["llm_groundedness"] = _safe_float(g_out.get("groundedness", g_out.get("groundedness_score")))
+                result["llm_groundedness_reason"] = g_out.get("groundedness_reason")
+            except Exception as exc:
+                errors.append(f"Groundedness: {exc}")
+
+        # 4. RelevanceEvaluator (meaningful for positive queries)
+        if self._relevance_eval is not None and generated and is_positive:
+            try:
+                rel_out = self._relevance_eval(query=query, response=generated)
+                result["llm_relevance"] = _safe_float(rel_out.get("relevance", rel_out.get("relevance_score")))
+                result["llm_relevance_reason"] = rel_out.get("relevance_reason")
+            except Exception as exc:
+                errors.append(f"Relevance: {exc}")
+
+        # 5. ResponseCompletenessEvaluator (when expected_answer exists)
+        if self._completeness_eval is not None and generated and expected_answer.strip() and is_positive:
+            try:
+                c_out = self._completeness_eval(response=generated, ground_truth=expected_answer)
+                result["llm_completeness"] = _safe_float(
+                    c_out.get("response_completeness", c_out.get("response_completeness_score"))
+                )
+                result["llm_completeness_reason"] = c_out.get("response_completeness_reason")
+            except Exception as exc:
+                errors.append(f"Completeness: {exc}")
+
+        if errors:
+            result["llm_error"] = "; ".join(errors)
+        return result
+
+
+# ---------------------------------------------------------------------------
 # Statistical significance testing (Paired randomization / Student-t)
 # ---------------------------------------------------------------------------
 
@@ -673,8 +1039,13 @@ class OfflineSimulatorRunner:
                         scored.append((did, round(rerank, 4)))
 
         scored.sort(key=lambda item: (-item[1], item[0]))
+        doc_by_id = {d["doc_id"]: d for d in allowed_docs}
         docs_out = [
-            {"document_id": did, "relevance_score": score}
+            {
+                "document_id": did,
+                "relevance_score": score,
+                "content": doc_by_id[did]["content"],
+            }
             for did, score in scored[:top_k]
         ]
 
@@ -881,7 +1252,7 @@ def _build_direct_search_body(
 ) -> Dict[str, Any]:
     body: Dict[str, Any] = {
         "top": top_k,
-        "select": "id,parentId,metadata_spo_item_name,sourceUrl",
+        "select": "id,parentId,metadata_spo_item_name,sourceUrl,content",
     }
     if mode == "bm25":
         body["search"] = query
@@ -923,13 +1294,23 @@ def _parse_direct_search_results(payload: Dict[str, Any], top_k: int) -> List[Di
         score = item.get("@search.rerankerScore")
         if score is None:
             score = item.get("@search.score", 0.0)
-        docs.append({"document_id": doc_id, "relevance_score": round(float(score), 4)})
+        content = str(item.get("content") or "").strip()[:2000]
+        docs.append({"document_id": doc_id, "relevance_score": round(float(score), 4), "content": content})
         if len(docs) >= top_k:
             break
     return docs
 
 
 def _parse_kb_references(payload: Dict[str, Any], top_k: int) -> List[Dict[str, Any]]:
+    # Also collect any extractive response text returned by Knowledge Base retrieve
+    kb_resp_snippets: List[str] = []
+    for block in payload.get("response") or []:
+        for part in block.get("content") or []:
+            txt = part.get("text")
+            if isinstance(txt, str) and txt.strip():
+                kb_resp_snippets.append(txt.strip())
+    fallback_kb_text = "\n".join(kb_resp_snippets)[:2000]
+
     docs: List[Dict[str, Any]] = []
     seen = set()
     for ref in payload.get("references", []):
@@ -946,7 +1327,15 @@ def _parse_kb_references(payload: Dict[str, Any], top_k: int) -> List[Dict[str, 
             continue
         seen.add(doc_id)
         score = ref.get("rerankerScore", 0.0)
-        docs.append({"document_id": doc_id, "relevance_score": round(float(score or 0.0), 4)})
+        raw_content = (
+            source_data.get("content")
+            or source_data.get("chunk")
+            or source_data.get("text")
+            or (fallback_kb_text if not docs else "")
+            or ""
+        )
+        content = str(raw_content).strip()[:2000]
+        docs.append({"document_id": doc_id, "relevance_score": round(float(score or 0.0), 4), "content": content})
         if len(docs) >= top_k:
             break
     return docs
@@ -975,6 +1364,16 @@ def diagnose_bad_case(row: Dict[str, Any]) -> Optional[str]:
         return "Retrieval Miss (Check Lexical/Vector Recall or ACL)"
     if mrr is not None and mrr < 1.0:
         return "Ranking Issue (Relevant Doc Found, Not Top-1; Tune Semantic Config)"
+    # Layer 2 (LLM-as-a-Judge) diagnostic buckets when Layer 1 passed
+    llm_g = row.get("llm_groundedness")
+    if llm_g is not None and llm_g < QUALITY_GATES["llm_groundedness_min"]:
+        return "Grounding / Hallucination Issue (Check Chunk Truncation or Prompt)"
+    llm_ret = row.get("llm_retrieval")
+    if llm_ret is not None and llm_ret < QUALITY_GATES["llm_retrieval_min"]:
+        return "Context Semantic Relevance Low (Doc Hit, Check Chunking / Noise)"
+    llm_comp = row.get("llm_completeness")
+    if llm_comp is not None and llm_comp < QUALITY_GATES["llm_completeness_min"]:
+        return "Incomplete Answer (Check Top-K / Multi-Doc Context)"
     return None
 
 
@@ -1010,6 +1409,8 @@ def aggregate_metrics(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "ms_ndcg_at_3": _avg(r.get("ms_ndcg_at_3") for r in rows),
         "ms_xdcg_at_3": _avg(r.get("ms_xdcg_at_3") for r in rows),
         "ms_fidelity": _avg(r.get("ms_fidelity") for r in rows),
+        "ms_top1_relevance": _avg(r.get("ms_top1_relevance") for r in rows),
+        "ms_holes": _avg(r.get("ms_holes") for r in rows),
         "ms_holes_ratio": _avg(r.get("ms_holes_ratio") for r in rows),
         # Industry IR metrics
         "recall_at_1": _avg(r.get("recall_at_1") for r in rows),
@@ -1034,6 +1435,20 @@ def aggregate_metrics(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "latency_p50_ms": _percentile(latencies, 50),
         "latency_p95_ms": _percentile(latencies, 95),
         "semantic_ranker_calls": total_sem_calls,
+        # Layer 2 (LLM-as-a-Judge, 1-5 scale)
+        "llm_retrieval": _avg(r.get("llm_retrieval") for r in rows),
+        "llm_groundedness": _avg(r.get("llm_groundedness") for r in rows),
+        "llm_relevance": _avg(r.get("llm_relevance") for r in rows),
+        "llm_completeness": _avg(r.get("llm_completeness") for r in rows),
+        "llm_evaluated_count": sum(
+            1
+            for r in rows
+            if any(
+                r.get(k) is not None
+                for k in ("llm_retrieval", "llm_groundedness", "llm_relevance", "llm_completeness")
+            )
+        ),
+        "llm_error_count": sum(1 for r in rows if r.get("llm_error")),
     }
 
     # Evaluate Quality Gates
@@ -1057,6 +1472,15 @@ def aggregate_metrics(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             else summary["latency_p95_ms"] <= QUALITY_GATES["latency_p95_ms_max"]
         ),
     }
+    if summary["llm_retrieval"] is not None:
+        gates["llm_retrieval"] = summary["llm_retrieval"] >= QUALITY_GATES["llm_retrieval_min"]
+    if summary["llm_groundedness"] is not None:
+        gates["llm_groundedness"] = summary["llm_groundedness"] >= QUALITY_GATES["llm_groundedness_min"]
+    if summary["llm_relevance"] is not None:
+        gates["llm_relevance"] = summary["llm_relevance"] >= QUALITY_GATES["llm_relevance_min"]
+    if summary["llm_completeness"] is not None:
+        gates["llm_completeness"] = summary["llm_completeness"] >= QUALITY_GATES["llm_completeness_min"]
+
     summary["quality_gates"] = gates
     summary["overall_pass"] = all(gates.values()) and error_count == 0
     return summary
@@ -1084,6 +1508,13 @@ def run_evaluation(
     latency_sla_ms: float = 2500.0,
     user_tokens: Optional[Dict[str, str]] = None,
     elevated_read: bool = False,
+    enable_llm_judge: bool = False,
+    judge_model: str = DEFAULT_JUDGE_MODEL,
+    answer_model: str = DEFAULT_ANSWER_MODEL,
+    llm_eval_e2e: bool = True,
+    llm_max_queries: Optional[int] = None,
+    llm_max_workers: int = 4,
+    llm_judge: Optional[Layer2LLMJudgeEvaluator] = None,
     save_report: bool = True,
     reports_dir: Path = DEFAULT_REPORTS_DIR,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
@@ -1105,6 +1536,14 @@ def run_evaluation(
     acl_eval = AclLeakageEvaluator()
     lat_eval = LatencyAndCostEvaluator(sla_ms=latency_sla_ms)
     ms_eval = MicrosoftDocumentRetrievalWrapper()
+
+    judge_runner: Optional[Layer2LLMJudgeEvaluator] = llm_judge
+    if enable_llm_judge and judge_runner is None:
+        judge_runner = Layer2LLMJudgeEvaluator(
+            judge_model=judge_model,
+            answer_model=answer_model,
+            eval_e2e=llm_eval_e2e,
+        )
 
     total_steps = len(rows_input) * len(modes)
     step = 0
@@ -1168,6 +1607,37 @@ def run_evaluation(
             record["diagnosis"] = diagnose_bad_case(record)
             per_query.append(record)
 
+        # Layer 2: LLM-as-a-Judge semantic & E2E RAG evaluation (concurrent)
+        if enable_llm_judge and judge_runner is not None:
+            target_indices = list(range(len(per_query)))
+            if llm_max_queries is not None and llm_max_queries > 0:
+                target_indices = target_indices[:llm_max_queries]
+
+            def _eval_one(idx: int) -> Tuple[int, Dict[str, Any]]:
+                rec = per_query[idx]
+                ctx_text = build_context_text(rec.get("retrieved_docs") or [])
+                out = judge_runner.evaluate_row(
+                    query=rec["query"],
+                    context=ctx_text,
+                    expected_answer=rec.get("expected_answer", ""),
+                    is_positive=bool(rec.get("ground_truth_docs")),
+                )
+                return idx, out
+
+            workers = max(1, min(int(llm_max_workers), len(target_indices) or 1))
+            if workers == 1:
+                for idx in target_indices:
+                    _, llm_scores = _eval_one(idx)
+                    per_query[idx].update(llm_scores)
+                    per_query[idx]["diagnosis"] = diagnose_bad_case(per_query[idx])
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(_eval_one, idx) for idx in target_indices]
+                    for fut in as_completed(futures):
+                        idx, llm_scores = fut.result()
+                        per_query[idx].update(llm_scores)
+                        per_query[idx]["diagnosis"] = diagnose_bad_case(per_query[idx])
+
         summary = aggregate_metrics(per_query)
         slices = aggregate_by_modality(per_query)
         bad_cases = [r for r in per_query if r.get("diagnosis")]
@@ -1214,6 +1684,11 @@ def run_evaluation(
         "top_k": top_k,
         "dataset_size": len(rows_input),
         "ms_evaluator_enabled": ms_eval.available,
+        "llm_judge_enabled": bool(enable_llm_judge and judge_runner is not None),
+        "llm_judge_model": judge_model if enable_llm_judge else None,
+        "llm_answer_model": (answer_model if (enable_llm_judge and llm_eval_e2e) else None),
+        "llm_eval_e2e": bool(llm_eval_e2e) if enable_llm_judge else False,
+        "llm_max_queries": llm_max_queries if enable_llm_judge else None,
         "quality_gate_thresholds": QUALITY_GATES,
         "mode_results": mode_results,
         "comparisons": comparisons,
@@ -1273,6 +1748,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET_PATH)
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--elevated-read", action="store_true")
+    parser.add_argument("--enable-llm-judge", action="store_true", help="Enable Layer 2 LLM-as-a-Judge evaluation")
+    parser.add_argument("--judge-model", default=DEFAULT_JUDGE_MODEL, help="Foundry judge model deployment")
+    parser.add_argument("--answer-model", default=DEFAULT_ANSWER_MODEL, help="Foundry RAG answer model deployment")
+    parser.add_argument("--retrieval-only", action="store_true", help="Only run RetrievalEvaluator (skip E2E RAG generation)")
+    parser.add_argument("--llm-max-queries", type=int, default=None, help="Optional cap on queries scored by Layer 2")
     parser.add_argument("--no-save", action="store_true")
     args = parser.parse_args(argv)
 
@@ -1282,17 +1762,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         modes=args.modes,
         top_k=args.top_k,
         elevated_read=args.elevated_read,
+        enable_llm_judge=args.enable_llm_judge,
+        judge_model=args.judge_model,
+        answer_model=args.answer_model,
+        llm_eval_e2e=not args.retrieval_only,
+        llm_max_queries=args.llm_max_queries,
         save_report=not args.no_save,
     )
 
-    print(f"Run ID: {report['run_id']} | Backend: {report['backend']} | Queries: {report['dataset_size']}")
+    print(
+        f"Run ID: {report['run_id']} | Backend: {report['backend']} | Queries: {report['dataset_size']} "
+        f"| Layer2: {report['llm_judge_model'] or 'OFF'}"
+    )
     for mode, mres in report["mode_results"].items():
         s = mres["summary"]
         status = "PASS" if s["overall_pass"] else "FAIL"
+        l2_str = ""
+        if report["llm_judge_enabled"]:
+            l2_str = (
+                f" | Ret={s['llm_retrieval']} Grd={s['llm_groundedness']} "
+                f"Rel={s['llm_relevance']} Cmp={s['llm_completeness']}"
+            )
         print(
             f"  [{status}] {mode:16s} | Recall@5={s['recall_at_5']} | MRR@10={s['mrr_at_10']} "
             f"| NDCG@3(MS)={s['ms_ndcg_at_3']} | Fidelity(MS)={s['ms_fidelity']} "
-            f"| ACL_Leak={s['acl_leakage_total']} | P95={s['latency_p95_ms']}ms"
+            f"| ACL_Leak={s['acl_leakage_total']} | P95={s['latency_p95_ms']}ms{l2_str}"
         )
     if report.get("report_path"):
         print(f"Saved report: {report['report_path']}")

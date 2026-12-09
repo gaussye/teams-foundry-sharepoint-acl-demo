@@ -728,6 +728,92 @@ python -B -m unittest discover -s tests -p "test_native_production.py" -v
 
 > **状态：** 生产管线已完成云端部署、7 份文档向量入库与 KB 切换；Teams 端 A/B 用户端到端实测待用户切换演示账号并确认发送测试消息后执行。
 
+## 11. 常见架构与运维 Q&A 备忘（Skillset / 格式 / 增量与 Reset）
+
+以下整理自架构设计与配置复核过程中的核心问题，便于后续运维与演示回顾。
+
+### 11.1 Azure AI Search 支持的 Skillset 技能分类
+
+官方共支持 **4 大类（21 种）** 技能（详见 [Predefined Skills Reference](https://learn.microsoft.com/en-us/azure/search/cognitive-search-predefined-skills)）：
+
+- **Azure 托管模型 / 多模态主力**：`ContentUnderstandingSkill`（当前方案使用）、`AzureOpenAIEmbeddingSkill`（当前方案使用）、`GenAI Prompt`（在入库管道内调用对话/视觉模型做自定义抽取或描述）。
+- **Foundry Tools 内置 AI 技能**：视觉类（`OCR`、`Image Analysis`、`Azure Vision multimodal embeddings`）、NLP 类（`Entity Recognition`、`Entity Linking`、`Custom Entity Lookup`、`Key Phrase Extraction`、`Language Detection`、`Text Translation`、`Sentiment`、`PII Detection`）。
+- **Utility 内部工具技能**（大多免费）：`Document Extraction`、`Text Split`、`Text Merge`、`Shaper`、`Conditional`。
+- **Custom 自定义技能**：`Web API`（HTTP 调用自定义 Azure Function / 第三方模型）、`AML`（调用 Foundry / Azure ML 模型端点）。
+
+### 11.2 不用 Content Understanding 时默认怎么处理？能否识别图片？
+
+- **仅配 Indexer、不配 Skillset**：只执行内置 **Document Cracking**，将整份文件提取为纯文本写入 `content`（不切块、无向量、不识别图片）。
+- **标准向量化向导默认（非 CU）**：`SplitSkill`（按固定字符硬切）+ `AzureOpenAIEmbeddingSkill` + `indexProjections`。
+- **不用 CU 时的图片识别方案**：
+  - 传统组合：开启 `imageAction` 后串接 `OcrSkill`（读文字）+ `ImageAnalysisSkill`（图注/标签）+ `MergeSkill`；
+  - 视觉大模型方案：`GenAI Prompt` 或自定义 `WebApiSkill` 调用多模态 LLM 描述图表（本仓库第 8 节的图表 POC 即采用此方式）；
+  - 多模态向量：`Azure Vision multimodal embeddings`。
+- **开启 CU 后是否重复提取文字？传统 Skill 还有用吗？**
+  - **不会重复**：Indexer 开启 `allowSkillsetToReadFileData: true`，CU 直接读取原始 `file_data` 生成带版面/表格/图表描述的 Markdown `text_sections`；`indexProjections` 仅映射 `/document/text_sections/*/content` 且配置 `projectionMode: "skipIndexingParentDocuments"`，不会再写入 Document Cracking 的纯文本。
+  - **CU 替代了**传统的文档解析 + `SplitSkill` + `OcrSkill` + `MergeSkill`，但**下游仍需要** `AzureOpenAIEmbeddingSkill` 做向量化，以及按业务需要补充的 NLP 技能（如 `PII Detection`、实体识别、翻译等）。
+
+### 11.3 支持的文件格式对比与限制
+
+| 维度 | 内置 Document Cracking | `ContentUnderstandingSkill`（15 种） |
+| --- | --- | --- |
+| **Office / 文档** | `DOCX/DOC/DOCM`、`XLSX/XLS/XLSM`、`PPTX/PPT/PPTM`、`MSG`、Word XML、`ODT/ODS/ODP`、`PDF`（仅内嵌文本）、`RTF`、`EPUB`、`EML` | 仅新版 OpenXML（`DOCX`、`XLSX`、`PPTX`）、`PDF`（不支持加密 PDF）、`RTF`、`EML` |
+| **文本 / 结构化 / 压缩** | `TXT`、`MD`、`HTML`、`JSON`、`CSV`、`XML`、`KML`、`ZIP`、`GZ`（SharePoint 另支持 Lists 与 ASPX 页面） | `TXT`、`MD`、`HTML`（不支持 `CSV/JSON/XML/ZIP/MSG` 及旧版 `.doc/.xls/.ppt`） |
+| **图片** | 不直接出文字（需开 `imageAction` 交下游 OCR/视觉技能） | 原生支持 `JPEG`、`JPG`、`PNG`、`BMP`、`HEIF`、`TIFF` |
+| **音视频 / OneNote** | 不支持 | 不支持（调用的是 `prebuilt-document` 分析器；单文件轮询超时默认 8 分钟） |
+
+### 11.4 CU 的语义切块（`chunkingProperties`）机制与可配项
+
+- **能力归属**：Content Understanding 底层原生提供的是**版面与结构解析**（识别标题层级、段落、跨页表格、图表及页码坐标）；`chunkingProperties.method = "semantic"` 是 **Azure AI Search `ContentUnderstandingSkill` 层**基于 CU 返回的版面边界按 Token 上限切块（*layout-aware semantic chunks*），**不会**额外调 LLM 或 Embedding 计算句子相似度，也与查询时的 Semantic Ranking 无关。
+- **可配置参数与配对约束**：
+
+| 参数 | `method: "semantic"` | `method: "fixedSize"`（默认） |
+| --- | --- | --- |
+| **`unit`** | 仅支持 `"tokens"`（可省略自动推断） | 仅支持 `"characters"`（可省略自动推断） |
+| **`maximumLength`** | `100` ~ `8,000`（默认 `500`） | `300` ~ `50,000`（默认 `500`） |
+| **`overlapLength`** | 仅支持省略或 `0` | 非负整数且 `< maximumLength / 2`（默认 `0`） |
+
+### 11.5 音频/视频等不支持格式的跳过与扩展方案（含 `references` 说明）
+
+- **当前行为**：`scripts/native_production.py` 通过 `indexedFileNameExtensions` 白名单限定支持的文档/图片后缀并设置 `failOnUnsupportedContentType: false`，SharePoint 中的音频/视频文件会被**静默跳过**，不会导致 Indexer 失败，也不会污染现有 `references`。
+- **未来扩展方式**：建独立异步管道（如 Azure Functions）从 SharePoint 拉取音视频，调用 Content Understanding 独立的 `prebuilt-audioSearch` / `prebuilt-videoSearch`（或 Azure Speech）转录为带时间戳文本后通过 Push API 入库。
+- **`references` 对齐要点**：只要 Push 写入时把原始 SharePoint `webUrl` 填入 `sourceUrl`、文件名填入 `metadata_spo_item_name`（对应 KS 的 `sourceDataFields`），并同步写入 `userIds`、`groupIds` 与 `SharePointSiteUrl`，KB 返回的 `references` 就能正常展示并点击跳转原文件；音频无页码时可将时间戳写入 `content` 或新增时间戳字段。
+- **为什么建议把音视频放独立 Index 再挂到同一个 KB 下**：
+  1. **删库重建互不影响**：改文档 Index schema 或彻底重建时，不会把已花钱转录好的音视频数据一起删掉；
+  2. **避免 `parentId` 冲突**：防止原生 Indexer 重跑或删除检测按相同 ID 覆盖/误删 Push 记录；
+  3. **Schema 各自干净**：文档用页码（`pageNumberFrom`/`pageNumberTo`），音视频用时间戳/说话人，挂在同一 Knowledge Base 下由 KB 自动统一并发检索并合并 `references`。
+
+### 11.6 增量更新、`parentId` 与 `Reset` 机制
+
+- **增量 = 跨文件增量 + 单文件整篇重建**：
+  - SharePoint Indexer 按文件变更记录（delta / ETag / 修改时间）只拉取**改动过的文件**；
+  - 哪怕只在文档中间改了几个字或删了几行，也会对**该单文件整篇重跑 CU + Embedding**，再按 `parentId` **先删掉该文件旧的全部 chunks，再写入新生成的 chunks**。因此 chunk 数量减少或边界位移时不会残留旧 chunk；整个文件被删除时也会按 `parentId` 自动清除全部关联 chunks。
+- **`parentId` 是什么**：1 份源文件切出 N 个 chunks 时，用于把所有子 chunk 关联回唯一源文件的外键（由 Indexer 基于 `metadata_spo_item_id` 编码自动填入）。同一文件切出的所有 chunks 共享相同的 `parentId`，各自拥有唯一的 `id`（主键）：
+  ```json
+  [
+    {
+      "id": "8f3a1c9b2e_aHR0cHM6Ly9tbm..._text_sections_0",
+      "parentId": "aHR0cHM6Ly9tbm...==",
+      "metadata_spo_item_name": "ACLDEMO_FINANCE_20261024_F482.docx",
+      "pageNumberFrom": 1,
+      "pageNumberTo": 1,
+      "ordinalPosition": 0
+    },
+    {
+      "id": "8f3a1c9b2e_aHR0cHM6Ly9tbm..._text_sections_1",
+      "parentId": "aHR0cHM6Ly9tbm...==",
+      "metadata_spo_item_name": "ACLDEMO_FINANCE_20261024_F482.docx",
+      "pageNumberFrom": 1,
+      "pageNumberTo": 2,
+      "ordinalPosition": 1
+    }
+  ]
+  ```
+- **`Reset` 操作的真实效果**：
+  - **不会清空 Index 数据**：`POST /indexers/{name}/reset` 仅清空 Indexer 的增量高水位线（watermark），线上查询不受影响。
+  - **Reset 后再 Run**：对数据源中仍存在的文件全量重跑（修改 Skillset 切块参数、开关图片描述、改映射后需要此操作），按 `parentId` 覆盖更新对应 chunks，**会重新产生 CU 与 Embedding 费用**。
+  - **注意**：不再被当前 Indexer 扫描到的孤儿旧数据（或手动 Push 进去且 `parentId` 不同的数据）不会被 Reset 清除；如需彻底清空整个 Index，需删除并重建 Index 或调用文档删除 API。
+
 ## 官方参考
 
 - [SharePoint Indexer及CA限制](https://learn.microsoft.com/en-us/azure/search/search-how-to-index-sharepoint-online)
