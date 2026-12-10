@@ -137,6 +137,29 @@ def _validate_schedule(interval):
     return {"interval": interval}
 
 
+DEFAULT_IMAGE_STORE_CONTAINER = "native-prod-images"
+_STORAGE_RESOURCE_ID_RE = re.compile(
+    r"^/subscriptions/[0-9a-fA-F-]+/resourceGroups/[^/]+/providers/Microsoft\.Storage/storageAccounts/[a-z0-9]{3,24}$"
+)
+_BLOB_CONTAINER_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$")
+
+
+def _validate_image_store(storage_resource_id, container):
+    if storage_resource_id is None:
+        return None, None
+    require(
+        isinstance(storage_resource_id, str)
+        and bool(_STORAGE_RESOURCE_ID_RE.match(storage_resource_id)),
+        "knowledge_store_storage_resource_id must be a valid Azure Storage ARM resource ID "
+        "(use Managed Identity ResourceId, never storage account keys)",
+    )
+    require(
+        isinstance(container, str) and bool(_BLOB_CONTAINER_RE.match(container)) and "--" not in container,
+        "knowledge_store_container must be a valid lowercase Azure Blob container name (3-63 chars)",
+    )
+    return storage_resource_id, container
+
+
 def configuration(
     *,
     foundry_uri=DEFAULT_FOUNDRY_URI,
@@ -151,6 +174,8 @@ def configuration(
     max_failed_items=5,
     max_failed_items_per_batch=1,
     disabled=True,
+    knowledge_store_storage_resource_id=None,
+    knowledge_store_container=DEFAULT_IMAGE_STORE_CONTAINER,
 ):
     """Build production-grade SharePoint Indexer + ContentUnderstandingSkill definitions."""
     require(foundry_uri.startswith("https://") and not foundry_uri.endswith("/"),
@@ -168,6 +193,8 @@ def configuration(
     chunking_payload = chunking_cfg.to_skill_payload()
     validated_extensions = _validate_extensions(extensions)
     schedule = _validate_schedule(schedule_interval)
+    storage_resource_id, image_container = _validate_image_store(
+        knowledge_store_storage_resource_id, knowledge_store_container)
 
     embedding_cfg = None
     if enable_vector_search:
@@ -195,7 +222,11 @@ def configuration(
         {"name": "sourceUrl", "type": "Edm.String", "retrievable": True},
         {"name": "SharePointSiteUrl", "type": "Edm.String", "sharepointSiteUrl": True,
          "filterable": True, "retrievable": False},
-    ] + [
+    ] + (
+        [{"name": "imagePath", "type": "Edm.String", "searchable": False,
+          "filterable": False, "retrievable": True}]
+        if storage_resource_id is not None else []
+    ) + [
         {"name": name, "type": "Collection(Edm.String)", "permissionFilter": name,
          "filterable": True, "retrievable": False}
         for name in ("userIds", "groupIds")
@@ -283,6 +314,9 @@ def configuration(
         {"name": "groupIds", "source": "/document/metadata_group_ids"},
         {"name": "SharePointSiteUrl", "source": "/document/metadata_spo_site_url"},
     ]
+    if storage_resource_id is not None:
+        projection_mappings.append(
+            {"name": "imagePath", "source": "/document/text_sections/*/imagePath"})
 
     if embedding_cfg is not None:
         skills.append({
@@ -303,7 +337,9 @@ def configuration(
         "name": SKILLSET,
         "description": (
             "Production Content Understanding semantic chunking + optional image descriptions "
-            "+ optional chunk embeddings + ACL index projections; no knowledgeStore."
+            "+ optional chunk embeddings + ACL index projections"
+            + ("; private Blob knowledgeStore file projection for normalized_images."
+               if storage_resource_id is not None else "; no knowledgeStore.")
         ),
         "skills": skills,
         "cognitiveServices": {
@@ -321,6 +357,18 @@ def configuration(
             "parameters": {"projectionMode": "skipIndexingParentDocuments"},
         },
     }
+    if storage_resource_id is not None:
+        skillset["knowledgeStore"] = {
+            "storageConnectionString": f"ResourceId={storage_resource_id};",
+            "projections": [{
+                "tables": [],
+                "objects": [],
+                "files": [{
+                    "storageContainer": image_container,
+                    "source": "/document/normalized_images/*",
+                }],
+            }],
+        }
 
     datasource = {
         "name": DS,
@@ -360,6 +408,13 @@ def configuration(
         }],
     }
 
+    source_data_fields = [
+        "id", "parentId", "metadata_spo_item_name", "sourceUrl",
+        "pageNumberFrom", "pageNumberTo", "content",
+    ]
+    if storage_resource_id is not None:
+        source_data_fields.append("imagePath")
+
     knowledge_source = {
         "name": KS,
         "kind": "searchIndex",
@@ -367,9 +422,7 @@ def configuration(
             "searchIndexName": INDEX,
             "semanticConfigurationName": semantic_name,
             "searchFields": [{"name": "content"}],
-            "sourceDataFields": [{"name": name} for name in (
-                "id", "parentId", "metadata_spo_item_name", "sourceUrl",
-                "pageNumberFrom", "pageNumberTo", "content")],
+            "sourceDataFields": [{"name": name} for name in source_data_fields],
         },
     }
 
@@ -629,6 +682,8 @@ def _config_from_args(args):
         enable_vector_search=not args.no_vectors,
         schedule_interval=None if args.schedule == "none" else args.schedule,
         batch_size=args.batch_size,
+        knowledge_store_storage_resource_id=args.image_store_resource_id,
+        knowledge_store_container=args.image_store_container,
     )
 
 
@@ -648,6 +703,17 @@ def main():
     parser.add_argument("--chunk-method", choices=("semantic", "fixedSize"), default="semantic")
     parser.add_argument("--chunk-max-length", type=int, default=500)
     parser.add_argument("--chunk-overlap", type=int, default=0)
+    parser.add_argument(
+        "--image-store-resource-id",
+        default=None,
+        help="Optional Azure Storage ARM resource ID to enable private Blob knowledgeStore "
+             "file projections for normalized_images + imagePath index field.",
+    )
+    parser.add_argument(
+        "--image-store-container",
+        default=DEFAULT_IMAGE_STORE_CONTAINER,
+        help="Blob container name for knowledgeStore normalized_images file projection.",
+    )
     parser.add_argument("--schedule", default=DEFAULT_SCHEDULE_INTERVAL)
     parser.add_argument("--batch-size", type=int, default=4)
     args = parser.parse_args()
