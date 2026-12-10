@@ -728,7 +728,7 @@ python -B -m unittest discover -s tests -p "test_native_production.py" -v
 
 > **状态：** 生产管线已完成云端部署、7 份文档向量入库与 KB 切换；Teams 端 A/B 用户端到端实测待用户切换演示账号并确认发送测试消息后执行。
 
-## 11. 常见架构与运维 Q&A 备忘（Skillset / 格式 / 增量与 Reset）
+## 11. 常见架构与运维 Q&A 备忘（Skillset / CU 计费 / 检索分层与评测排障）
 
 以下整理自架构设计与配置复核过程中的核心问题，便于后续运维与演示回顾。
 
@@ -813,6 +813,65 @@ python -B -m unittest discover -s tests -p "test_native_production.py" -v
   - **不会清空 Index 数据**：`POST /indexers/{name}/reset` 仅清空 Indexer 的增量高水位线（watermark），线上查询不受影响。
   - **Reset 后再 Run**：对数据源中仍存在的文件全量重跑（修改 Skillset 切块参数、开关图片描述、改映射后需要此操作），按 `parentId` 覆盖更新对应 chunks，**会重新产生 CU 与 Embedding 费用**。
   - **注意**：不再被当前 Indexer 扫描到的孤儿旧数据（或手动 Push 进去且 `parentId` 不同的数据）不会被 Reset 清除；如需彻底清空整个 Index，需删除并重建 Index 或调用文档删除 API。
+
+  ### 11.7 Content Understanding 计费、`ContentUnderstandingSkill` 图表识别与原生 CU 对比
+
+  - **Azure Content Understanding 参考定价（West US / USD，Azure Retail Prices）**：
+    - 文档解析：Minimal **$0.01 / 1K pages**、Basic **$1 / 1K pages**、Standard **$5 / 1K pages**；
+    - 音视频：Audio **$0.36 / hr**、Video **$1 / hr**；
+    - 生成式上下文增强（Generative Contextualization）：**$1 / 1M standard tokens** + 底层 Foundry 模型 Token 消耗。
+  - **`ContentUnderstandingSkill` 当前配置与图表识别能力**：
+    - 在 AI Search Skillset 中，`ContentUnderstandingSkill` 固定走 CU 的异步版面内容提取（Layout Content Extraction）。
+    - 当前线上 `teams-acl-demo-sp-native-prod-skillset` **已开启图片与图表识别**：`extractionOptions: ["images", "locationMetadata"]`，且绑定 `modelName`/`modelDeployment: "gpt-6-luna"`（可通过 `scripts/native_production.py --no-image-descriptions` 关闭），会将文档内嵌图片和图表转写为 Markdown 描述与 Chart JSON 并入 chunk `content`。
+  - **与直接调用原生 CU REST API 的差异**：
+    - `ContentUnderstandingSkill` 开箱集成 Indexer 管道与语义切块，但只暴露预设的文档版面提取与图片描述；
+    - 直接调原生 CU API 可自定义分析器（Custom Analyzer）、结构化 JSON Schema 抽取、自定义提示词以及音视频（`prebuilt-audioSearch` / `prebuilt-videoSearch`）处理，但需要自建外部流水线并通过 Push API 写入 Search。
+
+  ### 11.8 Foundry IQ 选型要点（Work IQ、Sensitivity Labels 与 Serverless vs Dedicated）
+
+  - **Work IQ Knowledge Source 与 Indexed SharePoint**：Work IQ 面向持有 **Microsoft 365 Copilot 许可**的终端用户，实时聚合其个人 M365 上下文（邮件、会议、Teams、SharePoint）；与面向组织知识库、支持自定义分块/多模态解析且无需全员 M365 Copilot 许可的 Indexed SharePoint 是**互补关系**，并非替代。
+  - **文档安全三层防线**：① **Sensitivity Labels**（Indexed 模式 Preview 支持 `purviewEnabled: true` 同步 Purview 密级标签）、② **ACLs**（`userIds`/`groupIds` 文档级权限过滤）、③ **RBAC Scopes**（资源与索引访问控制）。
+  - **Serverless（Preview）与 Dedicated SKU 功能差异**：
+    - Serverless 暂不支持出站 Shared Private Link / 私有网络 Indexer 执行；
+    - 不能在 Serverless 与 Dedicated 之间就地迁移（需重建索引）；
+    - Indexer 运行时长受共享累计配额限制，单索引容量上限低于 Dedicated（但支持多达 2 万个轻量索引）；
+    - 存在冷启动延迟且 Preview 阶段无生产 SLA，企业私有网络与高吞吐生产环境优先选 Dedicated SKU。
+
+  ### 11.9 检索两层架构：倒排索引、`searchable: true` vs `KS.searchFields` 与 L2 固定 Top-50 窗口
+
+  - **什么是倒排索引（Inverted Index）**：将“文档 → 词”反转为“**词 → 包含该词的文档列表（及词频/位置）**”，让 BM25 全文检索可以毫秒级定位命中文档并打分，避免全表扫描。在 Index 中设置 `searchable: true` 即为该字段建立倒排索引。
+  - **为什么 `Index.searchable: true` 与 `KS.searchFields: ["content"]` 不矛盾**：
+    - `Index.searchable: true` 是**入库期能力前提**（建了倒排索引、允许被搜；若为 `false` 则无法加入 `searchFields`）；
+    - `KS.searchFields` 是**查询期白名单**（等价于查询时传 `searchFields=content`），配置在 `scripts/native_production.py` 第 369 行 `knowledge_source["searchIndexParameters"]["searchFields"]`（以及 `scripts/indexed_acl.py` 第 211 行）。
+    - 当前线上 `teams-acl-demo-sp-native-prod-ks` 仅配了 `["content"]`，**未包含 `metadata_spo_item_name`**；在 7 份文档的 Demo 里不会暴露，但放进几千上万份文档的生产库后，强依赖文件名（如 `"Finance standalone"`）的查询可能在 L1 阶段排不到前 50 而彻底漏召。
+  - **检索各阶段条数与 L2 固定 50 条窗口**：
+
+  | 阶段 | 条数 | 是否可配 | 说明 |
+  | --- | --- | --- | --- |
+  | **L1 初筛召回** | 向量默认 `k=50`；混合 BM25 默认 `1000`（上限 `10000`） | 可配 | `vectorQueries[].k`、`hybridSearch.maxTextRecallSize`，经 RRF 融合排序 |
+  | **L1 → L2 精排窗口** | **固定 50 条** | **不可配（平台硬限制）** | Azure AI Search Semantic Ranker 固定只对 L1 前 50 条做交叉编码打分（`semanticConfiguration` 中已配 `titleField: metadata_spo_item_name`、`prioritizedContentFields: ["content"]`） |
+  | **最终返回** | 如 `top=3` / `5` / `10` | 可配 | 普通查询由 `top` 控制；KB `retrieve` 再叠加 `rerankerThreshold`（默认约 `1.9`）与输出预算截断 |
+
+  ### 11.10 评测 Bad Case 排障（`q017` / `q024` 与 `PRISM-*` 测试集说明）
+
+  - **`PRISM-*` 虚构图表测试集编号对照**（`PRISM` 虚构项目 + `F` Finance / `H` HR + 两位区分号，用于验证图表解析准确性与跨部门 ACL 隔离）：
+
+  | 编号 | 文件名 | 所属库与形态 | 柱状图数据（North / Central / South） |
+  | --- | --- | --- | --- |
+  | `PRISM-F82` | `prism-finance-standalone.png` | Finance 独立 PNG | 80 / 40 / 20 |
+  | `PRISM-F61` | `prism-finance-embedded.pdf` | Finance PDF 内嵌图 | 20 / 60 / 40 |
+  | `PRISM-H94` | `prism-hr-standalone.png` | HR 独立 PNG | 40 / 80 / 60 |
+  | `PRISM-H37` | `prism-hr-embedded.pdf` | HR PDF 内嵌图 | 60 / 20 / 80 |
+
+  - **评测运行 `eval-20261209T061804Z.json` 中 2 个 KB Bad Case 的根因**：
+    - 在 `bm25`/`vector`/`hybrid`/`hybrid_semantic` 模式下，`q017` 与 `q024` 均达到 **100% Recall@3（Rank #1）**，说明 CU 解析、向量与 ACL 均正常；仅在 `kb` 模式下触发 KB 默认 Reranker 截断线（约 `1.9`）：
+    - **`q017`（真实检索缺陷，KB 返回 `[]`）**：目标文档 `prism-finance-standalone.png` L2 得分 **`1.8513`**。根因是入库 `content` 主体为 Markdown 图片语法 + 机械罗列 + Chart.js JSON，缺乏自然语言描述，导致按自然语言问答训练的 L2 Cross-Encoder 对纯图表 chunk 基准分普遍偏低（`1.8–2.1`），叠加问句词 `metric` 与正文的微小语义差距跌破 `~1.9`。
+    - **`q024`（评测集口径过严，KB 仅返回 `standalone.png`）**：问句明确限定 `"Finance standalone bar chart image"`，`prism-finance-standalone.png` 得 `2.0027` 放行，而 `prism-finance-embedded.pdf`（内嵌 PDF、另一张图 `PRISM-F61`、标注仅 `relevance: 2`）得 **`1.8192`** 被过滤——L2 的语义区分其实准确，算 bad case 是因为 Recall 将 `relevance: 2` 次相关文档计入了必召回分母。
+  - **治本优化建议（避免盲目调低 `rerankerThreshold` 引入噪声）**：
+    1. **入库内容自然语言增强**：在 Skillset/入库阶段为图表补充自然语言摘要与业务上下文（如库名 `Finance` / `HR` 与极值结论），从根源将正样本 L2 分数拉升至 `2.5+`；
+    2. **开启 KB 查询规划**：将 `retrievalReasoningEffort` 从 `minimal` 提升至 `low`，允许模型改写/扩展查询词；
+    3. **补齐 `KS.searchFields`**：加入 `metadata_spo_item_name`，避免大库场景 L1 阶段漏召；
+    4. **校准评测集与指标口径**：清理 `q024`/`q025` 中非目标 PDF 标注，或规定 Recall 仅将 `relevance >= 3` 计入分母（`relevance: 2` 仅参与 NDCG 排序加权）。
 
 ## 官方参考
 
