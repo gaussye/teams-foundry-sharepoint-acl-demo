@@ -873,6 +873,86 @@ python -B -m unittest discover -s tests -p "test_native_production.py" -v
     3. **补齐 `KS.searchFields`**：加入 `metadata_spo_item_name`，避免大库场景 L1 阶段漏召；
     4. **校准评测集与指标口径**：清理 `q024`/`q025` 中非目标 PDF 标注，或规定 Recall 仅将 `relevance >= 3` 计入分母（`relevance: 2` 仅参与 NDCG 排序加权）。
 
+## 12. Copilot Studio 集成与实时 ACL 原图提取（MCP + Teams）
+
+### 12.1 架构背景：为什么采用“按需实时 ACL 拆图”
+
+在原生 SharePoint Indexer 中启用 `indexerPermissionOptions`（ACL 摄取）后，Azure AI Search 平台明确限制**不可同时启用** `Knowledge Store`（含官方 Image Serving 投影）、`Custom Web API Skill`、`Enrichment Cache` 与 `Debug Sessions`。
+
+因此本方案采用**双层解耦架构**：
+- **检索与理解层**：继续由 `ContentUnderstandingSkill` 生成文档与图表描述并写入受 ACL 保护的 Index，通过 **Foundry IQ（`teams-acl-demo-sp-native-kb`）** 执行用户级权限过滤与语义召回。
+- **原图提取与展示层**：在 Azure Container Apps 部署自定义 Streamable HTTP MCP 后端（`teams-acl-demo-bot-backend`），由 Copilot Studio 透传终端用户的 Delegated Microsoft Graph Token，按用户**实时 SharePoint ACL** 从原文件按需提取图片，并返回短时签名 URL 在 Teams 中直接内联渲染。
+
+```text
+Teams 终端用户（A / B）
+  -> Copilot Studio Agent（SharePoint ACL Image Agent）
+       ├─ Tool 1: Foundry IQ（teams-acl-demo-sp-native-kb）
+       │    └─ 按 ACL 检索授权文档片段、图表说明与 SharePoint sourceUrl
+       └─ Tool 2: 自定义 MCP（/mcp -> extract_document_images，带用户 OAuth 2.0 Graph Token）
+            -> ACA 后端（teams-acl-demo-bot-backend）
+                 -> Microsoft Graph Shares API（u!{base64url(sourceUrl)}/driveItem/content）
+                 -> SharePoint 按当前用户实时 ACL 放行或 403 拒绝
+                 -> 内存拆图 + 相关性排序 + 生成 180s HMAC 签名 URL（/api/images/{id}）
+  -> Teams 客户端内联渲染图片 + 展示 SharePoint 原文链接
+```
+
+### 12.2 自定义 MCP 图片提取实现（`bot_app/graph_extractor.py` & `bot_app/teams_bot.py`）
+
+- **对外接口**：
+  - `POST /mcp`：原生 Streamable HTTP JSON-RPC 2.0 MCP 端点（支持 `initialize`、`tools/list`、`tools/call`），向 Copilot Studio 暴露 `extract_document_images` 工具。
+  - `GET /api/images/{image_id}?exp=...&sig=...`：校验 HMAC-SHA256 签名与有效期（默认 **180 秒 TTL**），直接返回图片二进制；图片仅驻留进程内存（`EphemeralImageCache`），不落盘，规避 Base64 撑爆模型上下文及 Teams Adaptive Card 28KB 体积上限。
+  - `GET /health` 与 `GET /copilot-studio/openapi.json`：健康检查与 Swagger 2.0 导出；未携带有效令牌访问提取接口时 fail-closed 返回 `401`。
+- **实时 ACL 与安全边界**：
+  - 先对 `source_url` 执行 HTTPS SharePoint 域名白名单校验（防 SSRF），再编码为 Graph Shares API 标识 `u!{base64url}`；支持可选的 Entra OBO 令牌交换。
+  - 后端**不持有全租户读写兜底凭证**，完全依赖调用方透传的终端用户 Graph Token，由 SharePoint/Graph 实时判定是否可读。
+- **多格式拆图与多图筛选排序**：
+  - 当前实现通过 `/driveItem/content` 将授权原文件拉入内存，按格式提取（支持独立图片、`PDF`、`DOCX`、`PPTX`、`XLSX`）。
+  - 当单份文档包含多张图片时，依据传入的 **`page_number`（页码）**、**`query_hint`（检索命中的关键词/段落上下文）** 与 **`max_images`（默认最多 3 张）** 进行相关性打分排序并截断：
+    - **PDF（PyMuPDF）**：精确匹配 `page_number` 的页排最前 → 其余按页文本与 `query_hint` 的词重叠得分降序 → 同分按页序；优先提取内嵌图，若命中页为矢量图无内嵌图则以 150 DPI 整页渲染。
+    - **PPTX（ZIP/XML）**：精确匹配幻灯片页码优先 → 按每页文本与 `query_hint` 词重叠降序取 Top-N。
+    - **DOCX（ZIP/XML）**：解析 `word/document.xml`，对图片所在段落及相邻段落做加权窗口打分（**当前段 ×3 + 上一段 ×2 + 下一段 ×1**，贴合图注习惯），按窗口分降序取 Top-N。
+    - **XLSX（ZIP）**：按 `xl/media/*` 顺序提取前 `max_images` 张。
+
+### 12.3 Copilot Studio 配置与 Teams 实测流程
+
+1. **创建 Agent 并清理默认知识源**：创建 `SharePoint ACL Image Agent`，**关闭 `Search all websites`** 并**移除 Work IQ**（避免模型绕过 Foundry IQ 或混入个人 M365 邮件/聊天上下文）。
+2. **添加 Foundry IQ 工具**：通过 **Add a tool → Foundry IQ** 绑定既有的 `teams-acl-demo-sp-native-kb`（`outputMode: extractiveData`、`retrievalReasoningEffort: minimal`）。
+3. **添加自定义 MCP 工具与 OAuth 2.0（Manual）**：
+   - 通过 **Add a tool → Model Context Protocol (MCP)** 指向 `https://<aca-fqdn>/mcp`。
+   - 配置独立 Entra App Registration 的 **Client ID / Client Secret**、租户 `/oauth2/v2.0/authorize` 与 `/oauth2/v2.0/token`（Token & Refresh URL），以及委托权限 `Files.Read.All Sites.Read.All offline_access`。
+   - **原理说明**：Teams 自身的聊天登录令牌不会直接给到第三方 MCP 后端；通过这组 OAuth 2.0 配置，Copilot Studio 才能代表当前登录的 Teams 用户向 Entra ID 换取真实的委托 Graph Token 并通过 `Authorization: Bearer` 传给 `/mcp`。
+4. **配置严格 Instructions**：要求 Agent **必须从 Foundry IQ 获取事实**，若某主题无授权结果则直接说明“无授权结果”、严禁自行编造，且对空结果不要反复重试。
+5. **开启计费并发布到 Teams**：在 Power Platform Admin Center 为环境分配 **Copilot Credits**（试用 / Pay-as-you-go / 预购容量），否则 Preview 与 Teams 发布后 Agent 均无响应。完成后通过 **Channels → Teams** 发布并安装应用。
+6. **2026-12-11 Teams 真实端到端验证（User A：`gaussye@`）**：
+   - 发送同时询问 Finance 与 HR 文档并要求提取展示 Finance 图表的问题。
+   - 首次完成一次性 OAuth `Connect` 授权后，Agent 正确返回 Finance 的 `prism-finance-embedded.pdf`（`PRISM-F61`）与 `prism-finance-standalone.png`（`PRISM-F82`），在 Teams 内联渲染两张柱状图并附带 SharePoint 链接与 180s 签名提示；同时正确排除无权限的 HR 文档（明确答复无授权结果）。
+
+### 12.4 关键注意事项、实测性能分析与生产优化建议
+
+#### A. 配置与安全注意项
+- **切勿用 `admin@` 代替普通用户测权限隔离**：SharePoint 站点管理员或 Owners 组成员在源站默认可读全部库，必须使用普通测试账号 A/B 分别验证“能看到的”和“看不到的”。
+- **首次使用 OAuth 卡片行为**：每个新用户首次触发 `extract_document_images` 时，Teams 会弹出一次性的 **Connect / Continue** OAuth 卡片完成个人授权；若模型在用户尚未建连前并发发起 2 次工具调用，可能连续弹出两张 `Continue` 卡片（后续提问不再弹出）。
+- **多图筛选局限**：当前排序依赖图片周围文字与页码；若同一页有多张图或用户仅按纯视觉特征提问（如“给我那张红色折线图”），词重叠打分可能选不准，生产可结合 `ContentUnderstandingSkill` 图注描述或轻量视觉模型二次筛选。
+- **凭证与配置边界**：Client Secret、租户令牌和本地调试日志严禁提交到 Git 仓库。
+
+#### B. Teams 实测端到端耗时拆解（2026-12-11 日志实测）
+剔除首次 OAuth 人工点击等待后，单次机器处理总耗时约 **21.2 秒**（基于 Teams 消息时间戳与 ACA Log Analytics `ContainerAppConsoleLogs_CL`）：
+
+| 阶段 | 实测耗时 | 占比 | 说明 |
+| --- | --- | --- | --- |
+| 1. 编排规划 + 多次 Foundry IQ 检索 | **~9.3s** | ~44% | 本次对无权限的 HR 反复搜了 2 次，加上 Finance 共 2–3 次 `knowledge_base_retrieve` 往返 |
+| 2. 自定义 ACA MCP 后端（2 个文件） | **~1.1s** | ~5% | `teams-acl-demo-bot-backend` 配有 `minReplicas: 1`（无冷启动），1.1s 完成 MCP 握手 + 2 次 Graph OBO 下载与 PDF/PNG 拆图——**不是当前瓶颈** |
+| 3. 最终 LLM 生成 + Teams 渲染 | **~10.8s** | ~51% | Copilot Studio 汇总工具输出、生成完整 Markdown 并经 Bot Framework 推到 Teams 拉图渲染 |
+
+#### C. 性能与大文件/大图生产级优化建议
+1. **禁止对空结果反复重试 Foundry IQ（预计立省 4–6s）**：在 Agent Instructions 中明确要求合并关键词一次检索、无授权结果直接返回不重试，并精简最终输出格式以缩短生成时间。
+2. **工具支持批量文档入参**：将 `extract_document_images` 扩展为接受 `file_urls: list[str]`，一次工具调用并发处理多份文件，减少编排器多轮调度并避免首次弹出多张 OAuth 卡片。
+3. **大文件场景——解耦“实时验权”与“内容下载”（最治本）**：
+   - 当前为整文件拉入内存（`0.5 vCPU / 1Gi`），遇到 50MB+ PDF/PPTX 易慢或 OOM。
+   - 生产应先用用户实时 Graph Token 调极轻量元数据接口 `GET /v1.0/shares/u!{encoded}/driveItem?$select=id,eTag,size,name`（~150ms）验证实时 ACL；通过后按 `(driveItem.id, eTag)` 查共享缓存（Azure Redis / 私有 Blob），命中即直接签发短时 URL，跳过重复下载与拆图，文件变更时 `eTag` 自动失效（**只缓存内容，绝不缓存权限**）。
+4. **独立大图走 Graph Thumbnails API + 输出压缩**：对大体积独立图片直接请求 `driveItem/thumbnails/0/c1600x1600` 由 SharePoint 服务端按实时 ACL 生成轻量预览图；内嵌提取图在发给 Teams 前缩放至宽 `≤1280px` 并转 WebP/JPEG，高清原图通过 SharePoint 链接按需查看。
+5. **超大文件高并发终极形态**：结合 SharePoint Webhook 后台异步预拆图并按 `(driveItemId, eTag)` 存储，线上查询仍坚持先调 Graph 元数据实时验权。
+
 ## 官方参考
 
 - [SharePoint Indexer及CA限制](https://learn.microsoft.com/en-us/azure/search/search-how-to-index-sharepoint-online)
