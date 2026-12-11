@@ -110,8 +110,19 @@ def encode_sharepoint_share_id(source_url: str) -> str:
     return f"u!{encoded}"
 
 
-def _filename_from_url(source_url: str) -> str:
+def _filename_from_url(source_url: str, content_disposition: str = "") -> str:
+    if content_disposition:
+        m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', content_disposition, re.IGNORECASE)
+        if m:
+            candidate = PurePosixPath(urllib.parse.unquote(m.group(1).strip())).name
+            if candidate:
+                return candidate
     parsed = urllib.parse.urlparse(source_url)
+    qs = urllib.parse.parse_qs(parsed.query)
+    if qs.get("file"):
+        candidate = PurePosixPath(urllib.parse.unquote(qs["file"][0])).name
+        if candidate:
+            return candidate
     name = PurePosixPath(urllib.parse.unquote(parsed.path)).name
     return name or "document"
 
@@ -205,6 +216,7 @@ class GraphSharePointFetcher:
                     raise FileNotFoundError("Document not found or inaccessible in SharePoint.")
                 resp.raise_for_status()
                 content_type = resp.headers.get("content-type", "application/octet-stream").split(";")[0].strip()
+                content_disposition = resp.headers.get("content-disposition", "")
                 for part in resp.iter_bytes():
                     total += len(part)
                     if total > self.max_file_bytes:
@@ -213,7 +225,7 @@ class GraphSharePointFetcher:
                         )
                     chunks.append(part)
 
-        return b"".join(chunks), _filename_from_url(source_url), content_type
+        return b"".join(chunks), _filename_from_url(source_url, content_disposition), content_type
 
 
 def _normalize_zip_target(base_dir: str, target: str) -> str:

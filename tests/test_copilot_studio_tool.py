@@ -18,6 +18,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from bot_app.graph_extractor import (
     EphemeralImageCache,
+    _filename_from_url,
     encode_sharepoint_share_id,
     extract_images_from_document,
 )
@@ -160,6 +161,10 @@ class GraphExtractorTests(unittest.TestCase):
             encode_sharepoint_share_id("http://169.254.169.254/metadata/instance")
         with self.assertRaises(ValueError):
             encode_sharepoint_share_id("https://evil.example.com/secret.docx")
+
+        # SharePoint Doc.aspx webUrl extracts real filename from ?file=
+        doc_aspx = "https://mngenvmcap566860.sharepoint.com/sites/test/_layouts/15/Doc.aspx?sourcedoc=%7B123%7D&file=ACLDEMO_FINANCE.docx&action=default"
+        self.assertEqual(_filename_from_url(doc_aspx), "ACLDEMO_FINANCE.docx")
 
     def test_docx_query_hint_ranks_relevant_embedded_image_first(self):
         docx_bytes = _make_docx_with_two_images()
