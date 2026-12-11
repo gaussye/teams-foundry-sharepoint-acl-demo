@@ -5,7 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app
 
-RUN pip install --no-cache-dir fastapi uvicorn httpx azure-identity pydantic
+RUN pip install --no-cache-dir fastapi uvicorn httpx azure-identity pydantic pymupdf
 
 COPY bot_app /app/bot_app
 

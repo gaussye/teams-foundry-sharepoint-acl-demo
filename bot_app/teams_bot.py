@@ -14,15 +14,24 @@ Run locally:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
-from typing import Any, Dict, List, Optional, Protocol, Sequence
+from typing import Any, Dict, List, Literal, Optional, Protocol, Sequence
 
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, Response
 import httpx
 from pydantic import BaseModel, Field
 
+from bot_app.graph_extractor import (
+    DEFAULT_EPHEMERAL_TTL_SECONDS,
+    DocumentFetcher,
+    EphemeralImageCache,
+    ExtractedImage,
+    GraphSharePointFetcher,
+    build_copilot_studio_adaptive_card,
+    extract_images_from_document,
+)
 from bot_app.image_resolver import (
     AuthorizedChunk,
     AzureBlobImageStore,
@@ -209,6 +218,37 @@ class BotDependencies:
     answer_generator: AnswerGenerator
     image_store: ImageStore
     max_images: int = DEFAULT_MAX_IMAGES_PER_REPLY
+    document_fetcher: DocumentFetcher = field(default_factory=GraphSharePointFetcher)
+    image_cache: EphemeralImageCache = field(
+        default_factory=lambda: EphemeralImageCache(
+            ttl_seconds=int(os.environ.get("EPHEMERAL_IMAGE_TTL_SECONDS", str(DEFAULT_EPHEMERAL_TTL_SECONDS)))
+        )
+    )
+
+
+class ExtractDocumentImagesRequest(BaseModel):
+    sourceUrl: str = Field(..., description="SharePoint HTTPS URL of the authorized document or image.")
+    queryHint: str = Field(
+        default="",
+        description="Optional user question or matched chunk text used to locate the most relevant figure or page.",
+    )
+    pageNumber: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Optional 1-based page or slide number to prioritize.",
+    )
+    maxImages: int = Field(default=3, ge=1, le=5, description="Maximum number of images to return.")
+    pdfMode: Literal["auto", "embedded", "render_page"] = Field(
+        default="auto",
+        description="PDF extraction mode: auto (embedded images or page render fallback), embedded, or render_page.",
+    )
+
+
+class SearchAndExtractImagesRequest(BaseModel):
+    question: str = Field(..., min_length=1, description="User question to run against ACL-trimmed Foundry KB.")
+    topK: int = Field(default=5, ge=1, le=10, description="Number of authorized chunks to retrieve.")
+    maxImages: int = Field(default=3, ge=1, le=5, description="Maximum number of images to return.")
+    pdfMode: Literal["auto", "embedded", "render_page"] = Field(default="auto")
 
 
 class TeamsActivity(BaseModel):
@@ -325,16 +365,335 @@ def build_reply_activity(
     }
 
 
+def _extract_bearer_header(
+    authorization: Optional[str] = None,
+    x_ms_user_token: Optional[str] = None,
+) -> Optional[str]:
+    """Extract delegated end-user token from Authorization or x-ms-user-token header."""
+    for candidate in (x_ms_user_token, authorization):
+        if not candidate:
+            continue
+        raw = candidate.strip()
+        if raw.lower().startswith("bearer "):
+            raw = raw[7:].strip()
+        if raw:
+            return raw
+    return None
+
+
+def _public_base_url(request: Request) -> str:
+    configured = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if configured:
+        return configured
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    return f"{proto}://{host}".rstrip("/")
+
+
+def _cache_extracted_images(
+    extracted: Sequence[ExtractedImage],
+    cache: EphemeralImageCache,
+    base_url: str,
+) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    for idx, img in enumerate(extracted, start=1):
+        image_id, exp, sig = cache.put(img)
+        items.append({
+            "index": idx,
+            "imageUrl": f"{base_url}/api/images/{image_id}?exp={exp}&sig={sig}",
+            "contentType": img.content_type,
+            "label": img.label,
+            "documentName": img.document_name,
+            "sourceUrl": img.source_url,
+            "pageNumber": img.page_number,
+            "width": img.width,
+            "height": img.height,
+            "sizeBytes": len(img.data),
+            "extractionMethod": img.extraction_method,
+        })
+    return items
+
+
+def build_copilot_studio_swagger(host: str) -> Dict[str, Any]:
+    """Return a Power Platform / Copilot Studio compatible OpenAPI 2.0 (Swagger) definition."""
+    return {
+        "swagger": "2.0",
+        "info": {
+            "title": "SharePoint ACL Image Extractor Tool for Copilot Studio",
+            "description": (
+                "Fetches SharePoint documents on behalf of the signed-in Teams user via Microsoft Graph "
+                "(enforcing live SharePoint ACL), extracts embedded images from DOCX/PPTX/XLSX/PDF or "
+                "standalone image files in memory, and returns short-lived signed image URLs + Adaptive Card."
+            ),
+            "version": "1.0.0",
+        },
+        "host": host,
+        "basePath": "/",
+        "schemes": ["https"],
+        "consumes": ["application/json"],
+        "produces": ["application/json"],
+        "securityDefinitions": {
+            "oauth2_auth": {
+                "type": "oauth2",
+                "flow": "accessCode",
+                "authorizationUrl": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+                "tokenUrl": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+                "scopes": {
+                    "https://graph.microsoft.com/Files.Read.All": "Read SharePoint files on behalf of the signed-in user",
+                    "https://graph.microsoft.com/Sites.Read.All": "Read SharePoint sites on behalf of the signed-in user",
+                },
+            }
+        },
+        "security": [{"oauth2_auth": ["https://graph.microsoft.com/Files.Read.All"]}],
+        "paths": {
+            "/api/tools/extract-document-images": {
+                "post": {
+                    "operationId": "ExtractDocumentImages",
+                    "summary": "Extract authorized inline images from a SharePoint document",
+                    "description": (
+                        "Use when the user asks about a chart, diagram, screenshot, or visual inside a "
+                        "SharePoint document (DOCX, PPTX, XLSX, PDF, PNG, JPG). Enforces live SharePoint ACL "
+                        "using the signed-in user's delegated Microsoft Graph token."
+                    ),
+                    "parameters": [
+                        {
+                            "in": "body",
+                            "name": "body",
+                            "required": True,
+                            "schema": {
+                                "type": "object",
+                                "required": ["sourceUrl"],
+                                "properties": {
+                                    "sourceUrl": {
+                                        "type": "string",
+                                        "description": "Full SharePoint HTTPS URL of the cited document.",
+                                    },
+                                    "queryHint": {
+                                        "type": "string",
+                                        "description": "User question or chunk excerpt to locate the most relevant figure.",
+                                    },
+                                    "pageNumber": {
+                                        "type": "integer",
+                                        "description": "Optional 1-based page or slide number.",
+                                    },
+                                    "maxImages": {
+                                        "type": "integer",
+                                        "default": 3,
+                                        "description": "Maximum images to return (1-5).",
+                                    },
+                                    "pdfMode": {
+                                        "type": "string",
+                                        "enum": ["auto", "embedded", "render_page"],
+                                        "default": "auto",
+                                    },
+                                },
+                            },
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Extracted short-lived signed image URLs and ready-to-render Teams Adaptive Card.",
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "status": {"type": "string"},
+                                    "documentName": {"type": "string"},
+                                    "sourceUrl": {"type": "string"},
+                                    "imageCount": {"type": "integer"},
+                                    "expiresInSeconds": {"type": "integer"},
+                                    "images": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "index": {"type": "integer"},
+                                                "imageUrl": {"type": "string"},
+                                                "contentType": {"type": "string"},
+                                                "label": {"type": "string"},
+                                                "documentName": {"type": "string"},
+                                                "sourceUrl": {"type": "string"},
+                                                "pageNumber": {"type": "integer"},
+                                                "sizeBytes": {"type": "integer"},
+                                            },
+                                        },
+                                    },
+                                    "adaptiveCard": {"type": "object"},
+                                },
+                            },
+                        },
+                        "401": {"description": "Missing or invalid delegated user token."},
+                        "403": {"description": "SharePoint ACL denied access for the signed-in user."},
+                    },
+                }
+            }
+        },
+    }
+
+
 def create_app(deps: Optional[BotDependencies] = None) -> FastAPI:
     app = FastAPI(
-        title="Teams ACL RAG Bot Backend (Scheme A — Inline Authorized Images)",
-        version="1.0.0",
+        title="Teams ACL RAG Bot & Copilot Studio Image Tool Backend",
+        version="2.0.0",
     )
     app.state.deps = deps or _default_dependencies()
 
     @app.get("/health")
     def health() -> Dict[str, str]:
-        return {"status": "ok", "mode": "scheme-a-inline-images"}
+        return {"status": "ok", "mode": "copilot-studio-graph-image-tool"}
+
+    @app.get("/copilot-studio/openapi.json")
+    def copilot_studio_openapi(request: Request) -> Dict[str, Any]:
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+        return build_copilot_studio_swagger(host)
+
+    @app.get("/api/images/{image_id}")
+    def get_ephemeral_image(
+        image_id: str,
+        exp: int = Query(..., description="Unix expiration timestamp"),
+        sig: str = Query(..., description="HMAC-SHA256 signature"),
+    ) -> Response:
+        record = app.state.deps.image_cache.get(image_id, exp, sig)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Image expired or invalid signature")
+        return Response(
+            content=record.data,
+            media_type=record.content_type,
+            headers={
+                "Cache-Control": "private, no-store, max-age=0",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.post("/api/tools/extract-document-images")
+    def extract_document_images_tool(
+        req: ExtractDocumentImagesRequest,
+        request: Request,
+        authorization: Optional[str] = Header(default=None, alias="authorization"),
+        x_ms_user_token: Optional[str] = Header(default=None, alias="x-ms-user-token"),
+    ) -> Dict[str, Any]:
+        user_token = _extract_bearer_header(authorization, x_ms_user_token)
+        if not user_token:
+            raise HTTPException(status_code=401, detail=MISSING_USER_TOKEN_MESSAGE)
+
+        try:
+            file_bytes, doc_name, content_type = app.state.deps.document_fetcher.fetch_document(
+                req.sourceUrl, user_token
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        extracted = extract_images_from_document(
+            file_bytes,
+            doc_name,
+            req.sourceUrl,
+            content_type=content_type,
+            query_hint=req.queryHint,
+            page_number=req.pageNumber,
+            pdf_mode=req.pdfMode,
+            max_images=req.maxImages,
+        )
+        base_url = _public_base_url(request)
+        items = _cache_extracted_images(extracted, app.state.deps.image_cache, base_url)
+        card = (
+            build_copilot_studio_adaptive_card(items, title=f"Figures from {doc_name}")
+            if items
+            else None
+        )
+        return {
+            "status": "ok" if items else "no-images-found",
+            "documentName": doc_name,
+            "sourceUrl": req.sourceUrl,
+            "imageCount": len(items),
+            "expiresInSeconds": app.state.deps.image_cache.ttl_seconds,
+            "images": items,
+            "adaptiveCard": card,
+        }
+
+    @app.post("/api/tools/search-and-extract-images")
+    def search_and_extract_images_tool(
+        req: SearchAndExtractImagesRequest,
+        request: Request,
+        authorization: Optional[str] = Header(default=None, alias="authorization"),
+        x_ms_user_token: Optional[str] = Header(default=None, alias="x-ms-user-token"),
+        x_ms_graph_token: Optional[str] = Header(default=None, alias="x-ms-graph-token"),
+    ) -> Dict[str, Any]:
+        search_token = _extract_bearer_header(authorization, x_ms_user_token)
+        if not search_token:
+            raise HTTPException(status_code=401, detail=MISSING_USER_TOKEN_MESSAGE)
+        graph_token = _extract_bearer_header(None, x_ms_graph_token) or search_token
+
+        chunks = app.state.deps.retriever.retrieve(req.question.strip(), search_token, top_k=req.topK)
+        if not chunks:
+            return {
+                "status": "authorized-0-hits",
+                "answer": NO_ACCESS_MESSAGE,
+                "imageCount": 0,
+                "images": [],
+                "references": [],
+                "adaptiveCard": None,
+            }
+
+        answer_text = app.state.deps.answer_generator.generate(req.question.strip(), chunks)
+        all_extracted: List[ExtractedImage] = []
+        seen_urls = set()
+        for chunk in chunks:
+            if len(all_extracted) >= req.maxImages:
+                break
+            if not chunk.source_url or chunk.source_url in seen_urls:
+                continue
+            seen_urls.add(chunk.source_url)
+            try:
+                file_bytes, doc_name, content_type = app.state.deps.document_fetcher.fetch_document(
+                    chunk.source_url, graph_token
+                )
+            except (PermissionError, FileNotFoundError, ValueError):
+                continue
+            remaining = req.maxImages - len(all_extracted)
+            all_extracted.extend(
+                extract_images_from_document(
+                    file_bytes,
+                    doc_name,
+                    chunk.source_url,
+                    content_type=content_type,
+                    query_hint=f"{req.question} {chunk.content[:300]}",
+                    page_number=chunk.page_number_from,
+                    pdf_mode=req.pdfMode,
+                    max_images=remaining,
+                )
+            )
+
+        base_url = _public_base_url(request)
+        items = _cache_extracted_images(all_extracted, app.state.deps.image_cache, base_url)
+        card = (
+            build_copilot_studio_adaptive_card(
+                items,
+                title="Authorized Answer & Figures",
+                answer_text=answer_text,
+            )
+            if items
+            else None
+        )
+        return {
+            "status": "authorized",
+            "answer": answer_text,
+            "imageCount": len(items),
+            "expiresInSeconds": app.state.deps.image_cache.ttl_seconds,
+            "images": items,
+            "references": [
+                {
+                    "documentName": c.document_name,
+                    "sourceUrl": c.source_url,
+                    "pageNumberFrom": c.page_number_from,
+                    "pageNumberTo": c.page_number_to,
+                }
+                for c in chunks
+            ],
+            "adaptiveCard": card,
+        }
 
     @app.post("/api/messages")
     def messages(

@@ -1,0 +1,154 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "SharePoint ACL Image Extractor Tool for Copilot Studio",
+    "description": "Fetches SharePoint documents on behalf of the signed-in Teams user via Microsoft Graph (enforcing live SharePoint ACL), extracts embedded images from DOCX/PPTX/XLSX/PDF or standalone image files in memory, and returns short-lived signed image URLs + Adaptive Card.",
+    "version": "1.0.0"
+  },
+  "host": "teams-acl-demo-bot-backend.graybush-32e70f9b.westus2.azurecontainerapps.io",
+  "basePath": "/",
+  "schemes": [
+    "https"
+  ],
+  "consumes": [
+    "application/json"
+  ],
+  "produces": [
+    "application/json"
+  ],
+  "securityDefinitions": {
+    "oauth2_auth": {
+      "type": "oauth2",
+      "flow": "accessCode",
+      "authorizationUrl": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+      "tokenUrl": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+      "scopes": {
+        "https://graph.microsoft.com/Files.Read.All": "Read SharePoint files on behalf of the signed-in user",
+        "https://graph.microsoft.com/Sites.Read.All": "Read SharePoint sites on behalf of the signed-in user"
+      }
+    }
+  },
+  "security": [
+    {
+      "oauth2_auth": [
+        "https://graph.microsoft.com/Files.Read.All"
+      ]
+    }
+  ],
+  "paths": {
+    "/api/tools/extract-document-images": {
+      "post": {
+        "operationId": "ExtractDocumentImages",
+        "summary": "Extract authorized inline images from a SharePoint document",
+        "description": "Use when the user asks about a chart, diagram, screenshot, or visual inside a SharePoint document (DOCX, PPTX, XLSX, PDF, PNG, JPG). Enforces live SharePoint ACL using the signed-in user's delegated Microsoft Graph token.",
+        "parameters": [
+          {
+            "in": "body",
+            "name": "body",
+            "required": true,
+            "schema": {
+              "type": "object",
+              "required": [
+                "sourceUrl"
+              ],
+              "properties": {
+                "sourceUrl": {
+                  "type": "string",
+                  "description": "Full SharePoint HTTPS URL of the cited document."
+                },
+                "queryHint": {
+                  "type": "string",
+                  "description": "User question or chunk excerpt to locate the most relevant figure."
+                },
+                "pageNumber": {
+                  "type": "integer",
+                  "description": "Optional 1-based page or slide number."
+                },
+                "maxImages": {
+                  "type": "integer",
+                  "default": 3,
+                  "description": "Maximum images to return (1-5)."
+                },
+                "pdfMode": {
+                  "type": "string",
+                  "enum": [
+                    "auto",
+                    "embedded",
+                    "render_page"
+                  ],
+                  "default": "auto"
+                }
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Extracted short-lived signed image URLs and ready-to-render Teams Adaptive Card.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "type": "string"
+                },
+                "documentName": {
+                  "type": "string"
+                },
+                "sourceUrl": {
+                  "type": "string"
+                },
+                "imageCount": {
+                  "type": "integer"
+                },
+                "expiresInSeconds": {
+                  "type": "integer"
+                },
+                "images": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "index": {
+                        "type": "integer"
+                      },
+                      "imageUrl": {
+                        "type": "string"
+                      },
+                      "contentType": {
+                        "type": "string"
+                      },
+                      "label": {
+                        "type": "string"
+                      },
+                      "documentName": {
+                        "type": "string"
+                      },
+                      "sourceUrl": {
+                        "type": "string"
+                      },
+                      "pageNumber": {
+                        "type": "integer"
+                      },
+                      "sizeBytes": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                },
+                "adaptiveCard": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid delegated user token."
+          },
+          "403": {
+            "description": "SharePoint ACL denied access for the signed-in user."
+          }
+        }
+      }
+    }
+  }
+}
