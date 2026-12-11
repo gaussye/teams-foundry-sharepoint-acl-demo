@@ -296,6 +296,54 @@ class CopilotStudioToolApiTests(unittest.TestCase):
         self.assertEqual(data["imageCount"], 1)
         self.assertIsNotNone(data["adaptiveCard"])
 
+    def test_mcp_streamable_http_initialize_list_and_call(self):
+        init = self.client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertEqual(init.status_code, 200)
+        self.assertEqual(init.json()["result"]["serverInfo"]["name"], "sharepoint-acl-image-extractor")
+
+        listed = self.client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        self.assertEqual(listed.status_code, 200)
+        tool_names = [t["name"] for t in listed.json()["result"]["tools"]]
+        self.assertIn("extract_document_images", tool_names)
+
+        # Unauthenticated MCP call fails closed
+        unauth = self.client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "extract_document_images",
+                    "arguments": {"sourceUrl": "https://mngenvmcap566860.sharepoint.com/sites/test/TeamsAclDemoFinance/finance-report.docx"},
+                },
+            },
+        )
+        self.assertTrue(unauth.json()["result"]["isError"])
+
+        # Authorized User A gets signed image URL
+        ok = self.client.post(
+            "/mcp",
+            headers={"Authorization": "Bearer graph-token-user-a"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "extract_document_images",
+                    "arguments": {
+                        "sourceUrl": "https://mngenvmcap566860.sharepoint.com/sites/test/TeamsAclDemoFinance/finance-report.docx",
+                        "queryHint": "Finance Q3 revenue PRISM-F82",
+                        "maxImages": 1,
+                    },
+                },
+            },
+        )
+        res = ok.json()["result"]
+        self.assertFalse(res["isError"])
+        self.assertEqual(res["structuredContent"]["imageCount"], 1)
+        self.assertIn("/api/images/", res["structuredContent"]["images"][0]["imageUrl"])
+
 
 if __name__ == "__main__":
     unittest.main()

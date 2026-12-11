@@ -546,6 +546,167 @@ def create_app(deps: Optional[BotDependencies] = None) -> FastAPI:
         host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
         return build_copilot_studio_swagger(host)
 
+    @app.post("/mcp")
+    async def mcp_streamable_http(
+        request: Request,
+        authorization: Optional[str] = Header(default=None, alias="authorization"),
+        x_ms_user_token: Optional[str] = Header(default=None, alias="x-ms-user-token"),
+    ) -> Response:
+        """Streamable HTTP MCP endpoint (JSON-RPC 2.0) for Copilot Studio MCP connector."""
+        import json as _json
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return Response(
+                content=_json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": "Parse error"},
+                }),
+                status_code=400,
+                media_type="application/json",
+            )
+
+        req_id = payload.get("id")
+        method = payload.get("method", "")
+        params = payload.get("params") or {}
+
+        # Notifications have no id and expect 202 Accepted with empty body
+        if req_id is None and method.startswith("notifications/"):
+            return Response(status_code=202)
+
+        def _ok(result: Any) -> Response:
+            return Response(
+                content=_json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}),
+                media_type="application/json",
+            )
+
+        def _err(code: int, message: str) -> Response:
+            return Response(
+                content=_json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": code, "message": message},
+                }),
+                media_type="application/json",
+            )
+
+        if method == "initialize":
+            return _ok({
+                "protocolVersion": params.get("protocolVersion") or "2025-03-26",
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {
+                    "name": "sharepoint-acl-image-extractor",
+                    "version": "2.0.0",
+                },
+            })
+
+        if method == "ping":
+            return _ok({})
+
+        if method == "tools/list":
+            return _ok({
+                "tools": [
+                    {
+                        "name": "extract_document_images",
+                        "description": (
+                            "Fetches a SharePoint document on behalf of the signed-in Teams user via "
+                            "Microsoft Graph (enforcing live SharePoint ACL), extracts embedded images "
+                            "from DOCX/PPTX/XLSX/PDF or standalone image files in memory, and returns "
+                            "short-lived signed image URLs plus a ready-to-render Teams Adaptive Card."
+                        ),
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["sourceUrl"],
+                            "properties": {
+                                "sourceUrl": {
+                                    "type": "string",
+                                    "description": "Full SharePoint HTTPS URL of the cited document or image.",
+                                },
+                                "queryHint": {
+                                    "type": "string",
+                                    "description": "User question or matched excerpt to locate the most relevant figure.",
+                                },
+                                "pageNumber": {
+                                    "type": "integer",
+                                    "description": "Optional 1-based page or slide number.",
+                                },
+                                "maxImages": {
+                                    "type": "integer",
+                                    "default": 3,
+                                    "description": "Maximum number of images to return (1-5).",
+                                },
+                                "pdfMode": {
+                                    "type": "string",
+                                    "enum": ["auto", "embedded", "render_page"],
+                                    "default": "auto",
+                                },
+                            },
+                        },
+                    }
+                ]
+            })
+
+        if method == "tools/call":
+            tool_name = params.get("name")
+            args = params.get("arguments") or {}
+            if tool_name != "extract_document_images":
+                return _err(-32601, f"Unknown tool: {tool_name}")
+
+            user_token = _extract_bearer_header(authorization, x_ms_user_token)
+            if not user_token:
+                return _ok({
+                    "isError": True,
+                    "content": [{"type": "text", "text": MISSING_USER_TOKEN_MESSAGE}],
+                })
+
+            try:
+                tool_req = ExtractDocumentImagesRequest(**args)
+                file_bytes, doc_name, content_type = app.state.deps.document_fetcher.fetch_document(
+                    tool_req.sourceUrl, user_token
+                )
+            except PermissionError as exc:
+                return _ok({"isError": True, "content": [{"type": "text", "text": str(exc)}]})
+            except (FileNotFoundError, ValueError) as exc:
+                return _ok({"isError": True, "content": [{"type": "text", "text": str(exc)}]})
+            except Exception as exc:
+                return _ok({"isError": True, "content": [{"type": "text", "text": f"Invalid arguments or fetch error: {exc}"}]})
+
+            extracted = extract_images_from_document(
+                file_bytes,
+                doc_name,
+                tool_req.sourceUrl,
+                content_type=content_type,
+                query_hint=tool_req.queryHint,
+                page_number=tool_req.pageNumber,
+                pdf_mode=tool_req.pdfMode,
+                max_images=tool_req.maxImages,
+            )
+            base_url = _public_base_url(request)
+            items = _cache_extracted_images(extracted, app.state.deps.image_cache, base_url)
+            card = (
+                build_copilot_studio_adaptive_card(items, title=f"Figures from {doc_name}")
+                if items
+                else None
+            )
+            result_obj = {
+                "status": "ok" if items else "no-images-found",
+                "documentName": doc_name,
+                "sourceUrl": tool_req.sourceUrl,
+                "imageCount": len(items),
+                "expiresInSeconds": app.state.deps.image_cache.ttl_seconds,
+                "images": items,
+                "adaptiveCard": card,
+            }
+            return _ok({
+                "content": [{"type": "text", "text": _json.dumps(result_obj, ensure_ascii=False)}],
+                "structuredContent": result_obj,
+                "isError": False,
+            })
+
+        return _err(-32601, f"Method not found: {method}")
+
     @app.get("/api/images/{image_id}")
     def get_ephemeral_image(
         image_id: str,
